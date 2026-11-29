@@ -437,8 +437,11 @@ def test_edits_and_duplicate_texts_do_not_establish_recurrence(same_message,same
                for s in payload['sources']]
         return assessment(payload,facts=facts,recurring_claim=True,
                           question='Такое повторяется постоянно?')
-    engine,req,_,_,_,_=setup([first,second],ai=AI([assessment,recurrent]))
+    ai=AI([assessment,recurrent,recurrent])
+    engine,req,_,_,_,_=setup([first,second],ai=ai)
     assert engine.process(req).reason=='recurrence_requires_independent_episodes'
+    assert [call['purpose'] for call in ai.calls]==[
+        'assessment','generation','generation_review']
 
 
 def test_two_distinct_sourced_episodes_can_support_labelled_pattern_hypothesis():
