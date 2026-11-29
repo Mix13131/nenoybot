@@ -217,6 +217,7 @@ def test_human_to_human_replies_are_never_interrupted_even_when_reports(natural_
     "Сегодня я понял, что важную задачу постоянно сдвигаю из-за срочных мелочей.",
     "У меня не получается довести важный проект до конца, снова переношу сроки.",
     "Как нам лучше планировать задачи, если сроки постоянно срываются?",
+    "Перенос сроков поставки обсуждали несколько часов, но проблему пока не устранили; нужен свежий взгляд.",
 ])
 def test_short_meaningful_message_is_archived_and_reaches_proactive_ai(natural_pilot, text):
     p = natural_pilot

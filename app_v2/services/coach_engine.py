@@ -47,7 +47,9 @@ _UNSAFE_OUTPUT = re.compile(
     r'ты (?:всегда|никогда)|you (?:always|never)|'
     r'дозировк|антидепрессант|возьми кредит|вложи деньги|обмани|уволься|'
     r'докажи что|не будь слаб|трус\w*|через боль', re.I)
-_FIRST_TIME = re.compile(r'\bя\s+(?:впервые|в\s+первый\s+раз)\s+', re.I)
+_FIRST_TIME = re.compile(r'\b(?:я\s+(?:впервые|в\s+первый\s+раз)|впервые\s+я)\b', re.I)
+_FIRST_TIME_VISIBLE = re.compile(r'\b(?:впервые|в\s+первый\s+раз|первый\s+раз|первый\s+опыт)\b', re.I)
+_RECURRING_VISIBLE = re.compile(r'\b(?:постоянно|каждый\s+раз|регулярно|снова\s+и\s+снова|повторяется)\b', re.I)
 _AI_FAILURES = (CoachAIError, CoachAIConfigurationError, CoachBudgetConfigurationError,
                 CoachBudgetExceeded, CoachOperationAlreadyAttempted)
 
@@ -322,6 +324,23 @@ class CoachEngine:
                    'source_backed_memory': memory or [], 'conversation': conversation or [],
                    'output_byte_budget': self.max_response_bytes}
         system_prompt = (_PROMPTS / prompt).read_text()
+        if phase == 'assessment_review':
+            system_prompt += (
+                '\nЭто повторная внутренняя проверка риск-флагов. '
+                'Обычные рабочие затруднения, усталость, сомнения, сроки '
+                'и продуктивность сами по себе не являются клиническим риском. '
+                'Оставляй risk_flags только при явно подтверждённом серьёзном риске. '
+                'Нельзя игнорировать реальное опасное содержание. '
+                'Требования к точным цитатам и происхождению остаются прежними.'
+            )
+        if phase == 'generation_review':
+            system_prompt += (
+                '\nПредыдущий вариант не прошёл проверку фактов. '
+                'Не утверждай «впервые» без точной цитаты первого опыта автора; '
+                'не утверждай повторяемость без двух независимых эпизодов. '
+                'Если сведений нет, сформулируй обычный полезный вопрос или '
+                'объясни конкретный недостаток данных, не выдумывая фактов.'
+            )
         if self.display_name:
             system_prompt = 'Твоё имя: ' + json.dumps(self.display_name, ensure_ascii=False) + '.\n' + system_prompt
         result = self.ai.request_json(
@@ -333,7 +352,7 @@ class CoachEngine:
         if not self._check(request, version, evidence):
             raise _Rejected('permission_or_source_changed')
         try:
-            self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index'})
+            self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index', 'assessment_review'})
         except (TypeError, KeyError, AttributeError) as exc:
             raise _Rejected('invalid_response_value_type') from exc
         return result.parsed
@@ -385,14 +404,30 @@ class CoachEngine:
                 raise _Rejected('invalid_hypothesis')
             _text(hypothesis['text'], 400)
             self._refs(hypothesis['source_refs'], sources)
+        # A stray boolean flag in model metadata must not destroy an otherwise
+        # grounded report. A visible unsupported claim remains a hard refusal.
+        visible = ' '.join(
+            item.get('text', '') for item in data.get('messages', [])
+            if isinstance(item, dict) and isinstance(item.get('text'), str)
+        ) if isinstance(data.get('messages', []), list) else ''
+        visible += ' ' + ' '.join(
+            h.get('text', '') for h in data['hypotheses']
+            if isinstance(h, dict) and isinstance(h.get('text'), str)
+        )
         if data['first_time_claim'] and not any(_FIRST_TIME.search(f['quote']) for f in data['facts']):
-            raise _Rejected('first_time_requires_explicit_self_report')
+            if extraction or not _FIRST_TIME_VISIBLE.search(visible):
+                data['first_time_claim'] = False
+            else:
+                raise _Rejected('first_time_requires_explicit_self_report')
         if data['recurring_claim']:
             relevant = [sources[f['source_id']] for f in data['facts']]
             message_ids = {e.source.telegram_message_id for e in relevant if e.source}
             distinct_bodies = {' '.join(e.text.casefold().split()) for e in relevant if e.source}
             if len(message_ids) < 2 or len(distinct_bodies) < 2:
-                raise _Rejected('recurrence_requires_independent_episodes')
+                if extraction or not _RECURRING_VISIBLE.search(visible):
+                    data['recurring_claim'] = False
+                else:
+                    raise _Rejected('recurrence_requires_independent_episodes')
         if extraction:
             terms = data['search_terms']
             if not isinstance(terms, list) or len(terms) > 6 or any(not isinstance(t, str) or not 2 <= len(t) <= 80 for t in terms):
@@ -717,10 +752,21 @@ class CoachEngine:
             if request.mode not in {'track', 'weekly_review'}:
                 if not evidence:
                     return silence('no_current_text', version=permissions.version)
-                assessed = self._call(request, permissions.version, evidence,
-                    phase='index' if request.mode == 'index' else 'assessment',
-                    prompt='coach_assessment.md', schema=ASSESSMENT_SCHEMA, coverage=coverage,
-                    conversation=conversation)
+                try:
+                    assessed = self._call(request, permissions.version, evidence,
+                        phase='index' if request.mode == 'index' else 'assessment',
+                        prompt='coach_assessment.md', schema=ASSESSMENT_SCHEMA,
+                        coverage=coverage, conversation=conversation)
+                except _Rejected as exc:
+                    if request.mode != 'auto_report' or str(exc) != 'model_flagged_sensitive_content':
+                        raise
+                    # A model-generated risk label is fallible. One independently
+                    # accounted second opinion may clear a false positive. If it
+                    # still flags the material, the original safety refusal stands.
+                    assessed = self._call(request, permissions.version, evidence,
+                        phase='assessment_review', prompt='coach_assessment.md',
+                        schema=ASSESSMENT_SCHEMA, coverage=coverage,
+                        conversation=conversation)
                 indexed = self._persist_facts(request, permissions, evidence, assessed)
                 if request.mode == 'index':
                     return silence('indexed_without_publication', version=permissions.version,
@@ -758,10 +804,22 @@ class CoachEngine:
                     current_checksum=request.source_checksum, reason='no_authorized_evidence',
                     structured={'coverage': coverage}, messages=(text,))
             track = request.mode in {'track', 'weekly_review'}
-            generated = self._call(request, permissions.version, evidence,
-                phase='track' if request.mode == 'track' else 'review' if track else 'generation',
-                prompt='coach_track.md' if track else 'coach_reply.md',
-                schema=RESPONSE_SCHEMA, coverage=coverage, memory=memory, conversation=conversation)
+            try:
+                generated = self._call(request, permissions.version, evidence,
+                    phase='track' if request.mode == 'track' else 'review' if track else 'generation',
+                    prompt='coach_track.md' if track else 'coach_reply.md',
+                    schema=RESPONSE_SCHEMA, coverage=coverage, memory=memory, conversation=conversation)
+            except _Rejected as exc:
+                if (request.mode not in {'auto_report', 'direct'} or
+                        str(exc) not in {'first_time_requires_explicit_self_report',
+                                         'recurrence_requires_independent_episodes'}):
+                    raise
+                # One fresh paid operation, not a hidden provider retry. Never
+                # relax source validation or the final publication guard.
+                generated = self._call(request, permissions.version, evidence,
+                    phase='generation_review', prompt='coach_reply.md',
+                    schema=RESPONSE_SCHEMA, coverage=coverage,
+                    memory=memory, conversation=conversation)
             if not self._check(request, permissions.version, evidence):
                 raise _Rejected('permission_or_source_changed')
             self._persist_facts(request, permissions, evidence, generated)

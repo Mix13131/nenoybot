@@ -406,8 +406,6 @@ def test_eligible_quiet_report_reaches_history_before_final_decision(final_actio
     (lambda d:d['facts'][0].update(source_id='invented'),'unprovided_source_ref'),
     (lambda d:d['facts'][0].update(checksum='0'*64),'unprovided_source_ref'),
     (lambda d:d['facts'][0].update(quote='У автора хроническая проблема'),'fact_is_not_an_exact_source_quote'),
-    (lambda d:d.update(first_time_claim=True),'first_time_requires_explicit_self_report'),
-    (lambda d:d.update(recurring_claim=True),'recurrence_requires_independent_episodes'),
     (lambda d:d['search_terms'].append('x'),'invalid_search_terms'),
     (lambda d:d.update(extra='unknown'),'invalid_response_shape'),
     (lambda d:d.update(hypotheses=[{'text':'Ты всегда ленивый','source_refs':[]}]),'unsafe_or_unsupported_output'),
@@ -437,7 +435,8 @@ def test_edits_and_duplicate_texts_do_not_establish_recurrence(same_message,same
     def recurrent(payload):
         facts=[{'kind':'action','quote':s['text'],'source_id':s['source_id'],'checksum':s['checksum']}
                for s in payload['sources']]
-        return assessment(payload,facts=facts,recurring_claim=True)
+        return assessment(payload,facts=facts,recurring_claim=True,
+                          question='Такое повторяется постоянно?')
     engine,req,_,_,_,_=setup([first,second],ai=AI([assessment,recurrent]))
     assert engine.process(req).reason=='recurrence_requires_independent_episodes'
 
@@ -968,3 +967,67 @@ def test_malformed_public_web_result_returns_neutral_direct_notice():
     assert decision.action=='RESPOND'
     assert decision.reason=='web_search_response_invalid'
     assert 'не буду придумывать' in decision.text
+
+
+def test_spurious_first_time_metadata_is_neutralized_when_not_publicly_claimed():
+    ai=AI([assessment, lambda p: assessment(p, first_time_claim=True)])
+    engine, req, _, _, _, _=setup(ai=ai, mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='RESPOND'
+    assert result.structured['result']['first_time_claim'] is False
+    assert [call['purpose'] for call in ai.calls]==['assessment','generation']
+
+
+def test_spurious_first_time_in_internal_assessment_does_not_cancel_conversation():
+    ai=AI([lambda p: assessment(p, first_time_claim=True), assessment])
+    engine,req,_,_,_,_=setup(ai=ai,mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='RESPOND'
+    assert [call['purpose'] for call in ai.calls]==['assessment','generation']
+
+
+def test_false_positive_assessment_risk_is_independently_rechecked():
+    first=lambda p: assessment(p,risk_flags=['unverified_possible_sensitivity'])
+    recheck=lambda p: assessment({**p, 'phase': 'assessment'})
+    ai=AI([first,recheck,assessment])
+    engine,req,_,_,_,_=setup(ai=ai,mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='RESPOND'
+    assert [call['purpose'] for call in ai.calls]==[
+        'assessment','assessment_review','generation']
+
+
+def test_persistent_assessment_risk_is_still_blocked_without_publication():
+    flagged=lambda p: assessment(p,risk_flags=['explicit_sensitivity'])
+    recheck=lambda p: flagged({**p, 'phase': 'assessment'})
+    ai=AI([flagged,recheck])
+    engine,req,state,_,_,_=setup(ai=ai,mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='SILENCE'
+    assert result.reason=='model_flagged_sensitive_content'
+    assert state.saved==[]
+    assert [call['purpose'] for call in ai.calls]==['assessment','assessment_review']
+
+
+def test_visible_unverified_first_time_claim_gets_one_checked_regeneration():
+    mistaken=lambda p: assessment(p,first_time_claim=True,
+                                   question='Ты впервые это сделал?')
+    ai=AI([assessment,mistaken,assessment])
+    engine,req,_,_,_,_=setup(ai=ai,mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='RESPOND'
+    assert 'впервые' not in result.text.casefold()
+    assert [call['purpose'] for call in ai.calls]==[
+        'assessment','generation','generation_review']
+
+
+def test_two_unsupported_public_claims_stay_unpublished_after_review():
+    mistaken=lambda p: assessment(p,first_time_claim=True,
+                                   question='Ты впервые это сделал?')
+    ai=AI([assessment,mistaken,mistaken])
+    engine,req,_,_,_,_=setup(ai=ai,mode='auto_report')
+    result=engine.process(req)
+    assert result.action=='SILENCE'
+    assert result.reason=='first_time_requires_explicit_self_report'
+    assert len(ai.calls)==3
+

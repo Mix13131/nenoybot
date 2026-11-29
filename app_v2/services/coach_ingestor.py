@@ -127,6 +127,11 @@ def unsolicited_coaching_candidate(normalized, config: CoachConfig) -> bool:
     if len(text) >= 48 and _SELF_CONTEXT.search(text):
         if _REFLECTION.search(text) or _PERSONAL_PROBLEM.search(text):
             return True
+    # A separate human may raise a meaningful concern without using a
+    # first-person pronoun or report heading. Let AI judge the substance
+    # rather than refusing to analyse all ordinary multi-sentence messages.
+    if len(text) >= 55 and len(text.split()) >= 8:
+        return True
     return False
 
 
@@ -202,7 +207,9 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         if not config.enabled or not scope_enabled:
             return CoachIngestResult("disabled")
         if message.is_edited or message.contains_external_content or not message.available_text:
-            return CoachIngestResult("accepted", archived=archived)
+            reason = ("edit" if message.is_edited
+                      else "external" if message.contains_external_content else "no_text")
+            return CoachIngestResult("accepted", archived=archived, route=reason)
         permissions = repo.permissions(message.author_user_id)
         mode = None
         if is_coach_addressed(normalized, config):

@@ -125,3 +125,11 @@ def test_casual_or_social_messages_still_do_not_invite_unsolicited_coaching(text
 def test_meaningful_question_in_human_reply_does_not_interrupt_people():
     text="Как нам лучше распределить задачи, если сроки всё время срываются?"
     assert not unsolicited_coaching_candidate(update(text, replied_to=human_reply()), CONFIG)
+
+
+def test_standalone_substantive_message_without_heading_or_first_person_is_assessed():
+    text = ("Перенос сроков поставки обсуждали несколько часов; проблему пока не "
+            "устранили, решение коллеги расходится с планом. Нужен свежий взгляд.")
+    assert len(text) >= 55 and len(text.split()) >= 8
+    assert unsolicited_coaching_candidate(update(text), CONFIG)
+    assert not unsolicited_coaching_candidate(update(text, replied_to=human_reply()), CONFIG)

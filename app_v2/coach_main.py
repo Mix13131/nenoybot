@@ -93,7 +93,7 @@ def create_app(config: CoachConfig | None = None, *, connection_factory: Callabl
         # The response and commit behaviour are unchanged.
         route = getattr(result, "route", "none")
         if route not in {"direct", "auto_report", "index", "passive", "control",
-                         "track", "weekly_review", "none"}:
+                         "track", "weekly_review", "none", "edit", "external", "no_text"}:
             route = "none"
         print(json.dumps({"event": "coach_intake", "status": result.status
                           if result.status in {"accepted", "duplicate", "disabled",
