@@ -296,7 +296,10 @@ class CoachBudgetRepository:
             metrics = dict(zip(metric_names, (int(value) for value in row[5:12])))
             # The shared priced-tool reservation is not necessarily web search.
             # A speech transcription is a separate model/tool operation.
-            is_web = row[1] == 'web_research'
+            # Legacy priced-tool reservations used generic purposes before
+            # web-research acquired its own purpose code. Preserve that
+            # accounting; only media_transcription is the new separate class.
+            is_web = row[1] != 'media_transcription'
             is_transcription = row[1] == 'media_transcription'
             entry.update(metrics, maximum_latency_ms=row[12],
                          web_search_calls=int(row[13]) if is_web else 0,
