@@ -106,7 +106,7 @@ def _pdf_text(raw: bytes) -> str:
         raise MediaProcessingError("document_unreadable") from None
 
 
-def _video_parts(raw: bytes) -> tuple[list[tuple[str,bytes,str]], bytes | None]:
+def _video_parts(raw: bytes, *, duration: int | None = None) -> tuple[list[tuple[str,bytes,str]], bytes | None]:
     """Sample at most three JPEG frames and a bounded OGG audio track.
 
     ffmpeg subprocess is non-shell, no network protocol whitelisting bypass,
@@ -121,20 +121,29 @@ def _video_parts(raw: bytes) -> tuple[list[tuple[str,bytes,str]], bytes | None]:
         video=os.path.join(directory,"input.mp4")
         with open(video,"wb") as handle:
             handle.write(raw)
-        template=os.path.join(directory,"frame-%02d.jpg")
-        args=[binary,"-nostdin","-hide_banner","-loglevel","error","-y",
-              "-protocol_whitelist","file,pipe","-i",video,
-              "-vf","fps=1/10,scale=640:-2","-frames:v","3",template]
-        try:
-            subprocess.run(args,check=True,stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL,timeout=20)
-        except Exception:
-            raise MediaProcessingError("video_frames_unavailable") from None
+        # FPS=1/10 misses short clips altogether. Seek explicitly instead:
+        # beginning, midpoint and near the end when duration is known.
+        if type(duration) is int and 1<=duration<=180:
+            sample_seconds=(0, max(0,duration//2), max(0,duration-1))
+        else:
+            sample_seconds=(0,1,3)
         pictures=[]
-        for i,path in enumerate(sorted(Path(directory).glob("frame-*.jpg"))[:3]):
-            data=path.read_bytes()
-            if 0<len(data)<=2_000_000 and data.startswith(b"\xff\xd8"):
-                pictures.append(("image/jpeg",data,f"frame-{i+1}.jpg"))
+        for i,second in enumerate(dict.fromkeys(sample_seconds)):
+            target=os.path.join(directory,f"frame-{i:02d}.jpg")
+            args=[binary,"-nostdin","-hide_banner","-loglevel","error","-y",
+                  "-protocol_whitelist","file,pipe","-ss",str(second),"-i",video,
+                  "-frames:v","1","-vf","scale=640:-2",target]
+            try:
+                subprocess.run(args,check=True,stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,timeout=15)
+                if os.path.isfile(target):
+                    data=Path(target).read_bytes()
+                    if 0<len(data)<=2_000_000 and data.startswith(b"\xff\xd8"):
+                        pictures.append(("image/jpeg",data,f"frame-{i+1}.jpg"))
+            except Exception:
+                continue
+        if not pictures:
+            raise MediaProcessingError("video_frames_unavailable")
         if not pictures:
             raise MediaProcessingError("video_frames_unavailable")
         audio_path=os.path.join(directory,"audio.ogg")
@@ -285,7 +294,7 @@ class MediaExtractor:
                 raise MediaProcessingError("unsupported_video")
             if task.details.get("duration",0)>180:
                 raise MediaProcessingError("video_duration_unsupported")
-            frames,audio=_video_parts(blob)
+            frames,audio=_video_parts(blob,duration=task.details.get("duration"))
             scenes=self._vision(task,frames,purpose="media_video")
             speech=""
             if audio:
