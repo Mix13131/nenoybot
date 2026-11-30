@@ -140,3 +140,135 @@ def test_human_reply_media_stays_saved_but_does_not_start_unsolicited_coaching()
     runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
     assert runner.run_once()
     assert repo.finished[0][-1] is None
+
+
+
+def test_image_responses_payload_is_inline_bounded_and_does_not_store_provider_history():
+    from app_v2.services.coach_ai import OpenAIResponsesProvider
+    seen=[]
+    def handler(request):
+        data=json.loads(request.content)
+        seen.append(data)
+        return httpx.Response(200,json={
+            "model":"synthetic-model","status":"completed",
+            "usage":{"input_tokens":200,"output_tokens":40},
+            "output":[{"type":"message","content":[{"type":"output_text",
+                     "text":'{"text":"На изображении таблица с двумя строками."}'}]}],
+        })
+    provider=OpenAIResponsesProvider("synthetic-secret",transport=httpx.MockTransport(handler))
+    response=provider.complete_media_json(
+        model="synthetic-model",instructions="Опиши видимое содержимое.",
+        assets=[("image/jpeg",b"\xff\xd8\xffTEST_BYTES","photo.jpg")],
+        max_output_tokens=256,timeout_seconds=10)
+    assert response.status=="completed" and response.input_tokens==200
+    assert len(seen)==1
+    assert seen[0]["store"] is False and seen[0]["tools"]==[]
+    assert "previous_response_id" not in seen[0]
+    assert seen[0]["input"][0]["content"][1]["image_url"].startswith("data:image/jpeg;base64,")
+    assert "telegram.org" not in json.dumps(seen[0])
+
+
+def test_bounded_synthetic_video_frame_decoder_can_extract_real_frames(tmp_path):
+    from app_v2.services.coach_media import _video_parts
+    import subprocess
+    from pathlib import Path
+    ffmpeg=pytest.importorskip("imageio_ffmpeg").get_ffmpeg_exe()
+    target=tmp_path/"sample.mp4"
+    cmd=[ffmpeg,"-nostdin","-y","-hide_banner","-loglevel","error",
+         "-f","lavfi","-i","color=c=red:s=160x120:r=2",
+         "-t","3","-c:v","mpeg4","-pix_fmt","yuv420p",str(target)]
+    subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL,timeout=15)
+    frames,audio=_video_parts(target.read_bytes())
+    assert frames and len(frames)<=3
+    assert all(mime=="image/jpeg" and data.startswith(b"\xff\xd8")
+               for mime,data,_ in frames)
+    assert audio is None  # This intentionally synthetic video has no soundtrack.
+
+
+def test_transcription_reserves_cost_before_network_call_and_counts_duration():
+    from app_v2.services.coach_media import MediaExtractor
+    from app_v2.coach_config import CoachConfig
+    from app_v2.services.coach_ai import ProviderResponse
+
+    class Budget:
+        def __init__(self):
+            self.events=[]
+        def reserve(self,**kw):
+            self.events.append(("reserve",kw))
+        def reconcile(self,op,**kw):
+            self.events.append(("reconcile",kw))
+            return kw["tool_cost_microusd"]
+        def mark_uncertain(self,op,**kw):
+            self.events.append(("uncertain",kw))
+
+    class Provider:
+        def complete_media_json(self,**kw):
+            return ProviderResponse('{"text":"Файл"}',100,50,"synthetic-model")
+    budget=Budget()
+    def handler(request):
+        assert budget.events and budget.events[0][0]=="reserve"
+        assert request.url.path=="/v1/audio/transcriptions"
+        return httpx.Response(200,json={"text":"Я закончил важную задачу.",
+             "usage":{"type":"duration","seconds":4}})
+    config=CoachConfig(ai_enabled=True,openai_api_key="synthetic-openai-key",
+        ai_model="synthetic-model",ai_budget_mode="observe",
+        input_price_microusd_per_million=1_000_000,
+        output_price_microusd_per_million=2_000_000,
+        max_input_tokens=80_000,max_output_tokens=800,ai_timeout_seconds=20)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        extractor=MediaExtractor(config=config,provider=Provider(),
+                                 budget=budget,client=client)
+        result=extractor._transcribe(task(),b"OggS\x00SYNTHETIC",extension=".ogg")
+    assert result=="Я закончил важную задачу."
+    assert [event for event,_ in budget.events]==["reserve","reconcile"]
+    assert budget.events[-1][1]["tool_cost_microusd"]==300
+    assert budget.events[0][1]["purpose"]=="media_transcription"
+
+
+def test_photo_without_caption_is_indexed_without_uninvited_coaching():
+    repo=FakeMediaRepo([task(author=1003,kind="photo")])
+    extractor=SimpleNamespace(extract=lambda media,**kw: (
+        "[Описание изображения]\nНа рисунке две таблицы и схема рабочих процессов.","vision"))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished and repo.finished[0][-1] is None
+
+
+def test_spoken_mention_arny_in_voice_routes_to_direct_response():
+    repo=FakeMediaRepo([task(author=1003,kind="voice")])
+    extractor=SimpleNamespace(extract=lambda media,**kw: (
+        "[Распознанная речь из вложения; говорящий не идентифицирован.]\n"
+        "Арни, как лучше организовать мои задачи на завтра?","speech"))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished and repo.finished[0][-1]=="direct"
+
+
+def test_image_ai_is_reserved_before_any_provider_transport_and_reconciled():
+    from app_v2.services.coach_ai import CoachAI, CoachAIConfig, ProviderResponse
+    class Ledger:
+        def __init__(self):self.calls=[]
+        def reserve(self,**kw):self.calls.append(("reserved",kw))
+        def reconcile(self,operation_id,**kw):
+            self.calls.append(("settled",kw))
+            return 99
+        def mark_uncertain(self,*args,**kw):self.calls.append(("uncertain",kw))
+    class Vision:
+        def __init__(self,ledger):self.ledger=ledger
+        def complete_media_json(self,**kwargs):
+            assert self.ledger.calls[0][0]=="reserved"
+            assert len(kwargs["assets"])==1
+            return ProviderResponse('{"text":"На снимке два этапа работы."}',100,50,"synthetic-model")
+    ledger=Ledger()
+    cfg=CoachAIConfig("synthetic-model",None,80_000,500,1_000_000,2_000_000,10,
+                      budget_mode="observe")
+    ai=CoachAI(ledger,Vision(ledger),cfg)
+    result=ai.request_media_json(
+        operation_id="media-test:photo-1",purpose="media_vision",
+        instructions="Опиши видимое, без домыслов.",
+        assets=[("image/jpeg",b"\xff\xd8\xff" + b"a"*100,"photo.jpg")])
+    assert result.parsed["text"]=="На снимке два этапа работы."
+    assert [event for event,_ in ledger.calls]==["reserved","settled"]
+    assert ledger.calls[0][1]["max_output_tokens"]==500
+    assert ledger.calls[-1][1]["input_tokens"]==100

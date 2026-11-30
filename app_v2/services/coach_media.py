@@ -335,13 +335,18 @@ class CoachMediaProcessor:
                 self.repo.fail(task,"source_or_grant_changed")
                 return True
             from app_v2.services.coach_ingestor import _reply_to_another_person
-            current=SimpleNamespace(message={"text":text})
-            # Direct request in caption or voice overrides the passive default.
+            # Speech is allowed to invite a conversation. A photo or PDF
+            # description on its own is not a request to intervene; for those
+            # types the original human caption decides whether to speak.
+            spoken=text.split("]\n",1)[-1] if task.kind in {"voice","audio"} else ""
+            candidate=spoken if task.kind in {"voice","audio"} else (task.caption or "")
+            current=SimpleNamespace(message={"text":candidate})
             direct=task.direct or is_coach_addressed(current,self.config)
             mode=None
             if direct:
                 mode="direct"
-            elif not task.reply_to_human and unsolicited_coaching_candidate(current,self.config):
+            elif (not task.reply_to_human and candidate
+                  and unsolicited_coaching_candidate(current,self.config)):
                 mode="auto_report"
             self.repo.finish(task,text=text,origin=origin,mode=mode)
         except (CoachTelegramError,MediaProcessingError,CoachAIError) as exc:
