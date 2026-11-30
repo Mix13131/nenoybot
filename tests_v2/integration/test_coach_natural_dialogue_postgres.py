@@ -420,3 +420,113 @@ def test_stopping_automatic_comments_preserves_direct_dialogue_with_current_proo
     packets = p.provider.calls[before:]
     assert packets and all(packet['mode'] == 'direct' for packet in packets)
     assert any(marker in turn['text'] for packet in packets for turn in packet.get('conversation', []))
+
+
+
+def _media_update(p, *, author, kind="voice", caption=None, reply=None):
+    """One authenticated Telegram update, no manufactured sender identity."""
+    event=p.update("",author=author)
+    original=event["message"]
+    original.pop("text",None)
+    metadata={"file_id":"synthetic-file-id-0123456789","file_size":2048,
+              "duration":10,"mime_type":"audio/ogg"}
+    if kind=="photo":
+        original["photo"]=[{"file_id":"synthetic-photo-0123456","file_size":3000}]
+    else:
+        original[kind]=metadata
+    if caption is not None:
+        original["caption"]=caption
+    if reply is not None:
+        original["reply_to_message"]=reply
+    return event
+
+
+def test_media_from_two_different_participants_uses_distinct_author_proofs(natural_pilot):
+    from app_v2.services.coach_sources import CoachSourceSelector
+    from app_v2.repositories.source_archive_repo import SourceArchiveRepository
+    p=natural_pilot
+    worker=p.workers[TOPIC]
+    def extract(task, **kwargs):
+        if task.author_user_id==AUTHOR:
+            return ("Я сегодня понял, что проект тормозит, потому что не успеваю закрыть задачи.","speech")
+        return ("Я попробовал новый план, но пока не получилось довести его до результата.","speech")
+    worker.media.extractor.extract=extract
+    first=_media_update(p,author=AUTHOR)
+    second=_media_update(p,author=AUTHOR+1)
+    one=ingest_coach_update(first,conn=p.conn,config=p.config)
+    two=ingest_coach_update(second,conn=p.conn,config=p.config)
+    assert one.archived and one.queued and one.route=="media"
+    assert two.archived and two.queued and two.route=="media"
+    p.drain()
+    sent=[r for r in replies(p) if r.mode=="auto_report"]
+    assert len(sent)==2
+    assert {r.author_user_id for r in sent}=={AUTHOR,AUTHOR+1}
+    original=p.conn.execute(
+        "SELECT available_text FROM source_archive_revisions ORDER BY telegram_update_id"
+    ).fetchall()
+    assert original==[(None,),(None,)],"Original Telegram source must remain immutable"
+    selector=CoachSourceSelector(SourceArchiveRepository(p.conn))
+    for user in (AUTHOR,AUTHOR+1):
+        row=p.conn.execute(
+            "SELECT source_id FROM coach_media_jobs WHERE author_user_id=%s",(user,)
+        ).fetchone()
+        resolved=selector.current(chat_id=CHAT,message_thread_id=TOPIC,
+                                  author_user_id=user,source_id=row[0])
+        assert resolved is not None and resolved.body_coverage=="partial"
+        assert "проект тормозит" in resolved.available_text if user==AUTHOR else "новый план" in resolved.available_text
+        other=selector.current(chat_id=CHAT,message_thread_id=TOPIC,
+                               author_user_id=AUTHOR+1 if user==AUTHOR else AUTHOR,
+                               source_id=row[0])
+        assert other is None
+
+
+def test_unrelated_personal_media_reply_is_archived_without_unsolicited_reply(natural_pilot):
+    p=natural_pilot
+    event=_media_update(p,author=AUTHOR,kind="photo",reply={
+        "message_id":66,"from":{"id":AUTHOR+1,"is_bot":False},"text":"Вот пример."
+    })
+    worker=p.workers[TOPIC]
+    worker.media.extractor.extract=lambda task,**kw: (
+        "Я сегодня сделал важную работу и заметил, что упираюсь в сроки.","vision")
+    accepted=ingest_coach_update(event,conn=p.conn,config=p.config)
+    assert accepted.queued and accepted.route=="media"
+    p.drain()
+    assert replies(p)==[]
+    assert p.conn.execute("SELECT status FROM coach_media_jobs").fetchone()==("completed",)
+
+
+def test_media_derived_text_is_scrubbed_on_author_forget(natural_pilot):
+    from app_v2.repositories.source_archive_repo import SourceArchiveRepository
+    p=natural_pilot
+    worker=p.workers[TOPIC]
+    worker.media.extractor.extract=lambda task,**kw: (
+        "Я сегодня заметил, что работа над планом идёт намного медленнее.","speech")
+    event=_media_update(p,author=AUTHOR)
+    assert ingest_coach_update(event,conn=p.conn,config=p.config).queued
+    p.drain()
+    archive=SourceArchiveRepository(p.conn)
+    archive.forget_sources(chat_id=CHAT,message_thread_id=TOPIC,
+                           author_user_id=AUTHOR,actor_user_id=AUTHOR)
+    status=p.conn.execute(
+        "SELECT status,extracted_text,file_id,caption FROM coach_media_jobs"
+    ).fetchone()
+    assert status==("cancelled",None,None,None)
+
+
+def test_media_revoked_while_working_does_not_persist_transcript(natural_pilot):
+    from app_v2.repositories.coach_media_repo import CoachMediaRepository
+    from app_v2.repositories.source_archive_repo import SourceArchiveRepository
+    p=natural_pilot
+    event=_media_update(p,author=AUTHOR)
+    assert ingest_coach_update(event,conn=p.conn,config=p.config).queued
+    media=CoachMediaRepository(p.conn,chat_id=CHAT,message_thread_id=TOPIC)
+    task=media.claim()
+    assert task is not None and media.authorized(task)
+    SourceArchiveRepository(p.conn).forget_sources(
+        chat_id=CHAT,message_thread_id=TOPIC,author_user_id=AUTHOR,actor_user_id=AUTHOR)
+    assert not media.authorized(task)
+    assert not media.finish(task,text="Это больше не должно появиться.",
+                            origin="speech",mode="auto_report")
+    assert p.conn.execute(
+        "SELECT count(*) FROM coach_jobs WHERE mode='auto_report'"
+    ).fetchone()[0]==0

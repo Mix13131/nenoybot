@@ -288,18 +288,27 @@ class CoachBudgetRepository:
                         'unsettled_reserved_microusd', 'latency_samples', 'total_latency_ms')
         totals = dict.fromkeys(metric_names, 0)
         totals.update(settled_operations=0, reserved_operations=0, uncertain_operations=0,
-                      maximum_latency_ms=None, web_search_calls=0, web_search_cost_microusd=0)
+                      maximum_latency_ms=None, web_search_calls=0, web_search_cost_microusd=0,
+                      media_transcription_calls=0, media_transcription_cost_microusd=0)
         breakdown = []
         for row in rows:
             entry = dict(zip(('budget_mode', 'purpose', 'model', 'status', 'outcome'), row[:5]))
             metrics = dict(zip(metric_names, (int(value) for value in row[5:12])))
+            # The shared priced-tool reservation is not necessarily web search.
+            # A speech transcription is a separate model/tool operation.
+            is_web = row[1] == 'web_research'
+            is_transcription = row[1] == 'media_transcription'
             entry.update(metrics, maximum_latency_ms=row[12],
-                         web_search_calls=int(row[13]), web_search_cost_microusd=int(row[14]))
+                         web_search_calls=int(row[13]) if is_web else 0,
+                         web_search_cost_microusd=int(row[14]) if is_web else 0,
+                         media_transcription_calls=int(row[13]) if is_transcription else 0,
+                         media_transcription_cost_microusd=int(row[14]) if is_transcription else 0)
             breakdown.append(entry)
             for name, value in metrics.items():
                 totals[name] += value
-            totals['web_search_calls'] += entry['web_search_calls']
-            totals['web_search_cost_microusd'] += entry['web_search_cost_microusd']
+            for key in ('web_search_calls', 'web_search_cost_microusd',
+                        'media_transcription_calls', 'media_transcription_cost_microusd'):
+                totals[key] += entry[key]
             totals[row[3] + '_operations'] += metrics['operations']
             if row[12] is not None:
                 totals['maximum_latency_ms'] = max(totals['maximum_latency_ms'] or 0, row[12])

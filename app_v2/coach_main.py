@@ -53,6 +53,7 @@ def create_app(config: CoachConfig | None = None, *, connection_factory: Callabl
                 if config.ai_enabled:
                     conn.execute("SELECT budget_mode,cap_microusd FROM coach_budget_days LIMIT 0")
                     conn.execute("SELECT 1 FROM coach_ai_operations LIMIT 0")
+                conn.execute("SELECT extracted_text,status FROM coach_media_jobs LIMIT 0")
         except Exception:
             raise HTTPException(503, "Coach database is not ready") from None
         return {"status": "ready", "service": "coach-web", "enabled": config.enabled,
@@ -93,7 +94,8 @@ def create_app(config: CoachConfig | None = None, *, connection_factory: Callabl
         # The response and commit behaviour are unchanged.
         route = getattr(result, "route", "none")
         if route not in {"direct", "auto_report", "index", "passive", "control",
-                         "track", "weekly_review", "none", "edit", "external", "no_text"}:
+                         "track", "weekly_review", "none", "edit", "external", "no_text",
+                         "media", "media_ignored"}:
             route = "none"
         print(json.dumps({"event": "coach_intake", "status": result.status
                           if result.status in {"accepted", "duplicate", "disabled",

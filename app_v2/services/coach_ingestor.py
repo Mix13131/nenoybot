@@ -15,6 +15,7 @@ from app_v2.adapters.telegram_archive import archive_message_from_update
 from app_v2.adapters.telegram_webhook import normalize_update
 from app_v2.coach_config import CoachConfig
 from app_v2.repositories.coach_repo import CoachRepository
+from app_v2.repositories.coach_media_repo import CoachMediaRepository
 from app_v2.repositories.coach_scope_repo import CoachScopeRepository, membership_from_update
 from app_v2.repositories.source_archive_repo import SourceArchiveRepository
 from app_v2.services.coach_controls import CoachControls
@@ -206,6 +207,20 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
                                          route=control.job_mode or "control")
         if not config.enabled or not scope_enabled:
             return CoachIngestResult("disabled")
+        # Persist media work only after the authenticated archival receipt.
+        # This is intentionally separate from normal text analysis: it must
+        # not issue a coach reply about an attachment before inspecting bytes.
+        if (message.content_kind in {"voice","audio","photo","document","video","video_note"}
+                and not message.is_edited and not message.contains_external_content
+                and captured is not None and captured.status in {"archived","duplicate"}
+                and captured.source_id and captured.checksum):
+            enqueued=CoachMediaRepository(
+                conn,chat_id=message.chat_id,message_thread_id=message.message_thread_id
+            ).enqueue(message,source_id=captured.source_id,checksum=captured.checksum,
+                      normalized=normalized,addressed=is_coach_addressed(normalized,config),
+                      reply_to_human=_reply_to_another_person(normalized,config))
+            return CoachIngestResult("accepted",archived=archived,queued=enqueued,
+                                     route="media" if enqueued else "media_ignored")
         if message.is_edited or message.contains_external_content or not message.available_text:
             reason = ("edit" if message.is_edited
                       else "external" if message.contains_external_content else "no_text")

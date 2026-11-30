@@ -49,13 +49,24 @@ _NAMES = (
     'contains_external_content', 'consent_version', 'checksum', 'access_version',
     'source_origin', 'import_batch_id',
 )
-_COLUMNS = ', '.join('c.version AS access_version' if name == 'access_version' else 'r.' + name for name in _NAMES)
+_BODY = "COALESCE(j.extracted_text, r.available_text)"
+_COLUMNS = ', '.join(
+    'c.version AS access_version' if name == 'access_version'
+    else _BODY + ' AS available_text' if name == 'available_text'
+    else "CASE WHEN j.extracted_text IS NOT NULL THEN 'partial' ELSE r.body_coverage END AS body_coverage"
+         if name == 'body_coverage'
+    else 'r.' + name
+    for name in _NAMES
+)
 _JOIN = '''FROM source_archive_revisions r
     JOIN source_archive_messages m ON m.chat_id=r.chat_id
       AND m.telegram_message_id=r.telegram_message_id AND m.latest_source_id=r.source_id
     JOIN source_archive_consents c ON c.chat_id=r.chat_id
       AND c.message_thread_id=r.message_thread_id AND c.author_user_id=r.author_user_id
     JOIN source_archive_scopes s ON s.chat_id=r.chat_id AND s.message_thread_id=r.message_thread_id
+    LEFT JOIN coach_media_jobs j ON j.source_id=r.source_id AND j.source_checksum=r.checksum
+      AND j.status='completed' AND j.chat_id=r.chat_id AND j.message_thread_id=r.message_thread_id
+      AND j.author_user_id=r.author_user_id
     WHERE r.chat_id=%s AND r.message_thread_id=%s AND r.author_user_id=%s
       AND r.source_status='active' AND NOT m.is_deleted AND s.enabled AND c.retain_source'''
 
@@ -90,13 +101,13 @@ class CoachSourceSelector:
             AND r.occurred_at >= %s AND r.occurred_at < %s'''
         counts = self.archive.conn.execute(
             '''SELECT COUNT(*), COUNT(*) FILTER (
-                   WHERE NOT r.contains_external_content AND r.available_text IS NOT NULL),
+                   WHERE NOT r.contains_external_content AND ''' + _BODY + ''' IS NOT NULL),
                    COUNT(*) FILTER (WHERE r.body_coverage <> 'full') ''' + base, params,
         ).fetchone()
-        eligible = base + ' AND NOT r.contains_external_content AND r.available_text IS NOT NULL'
+        eligible = base + ' AND NOT r.contains_external_content AND ' + _BODY + ' IS NOT NULL'
         if terms:
             predicate = ''' AND EXISTS (SELECT 1 FROM unnest(%s::text[]) term
-                WHERE strpos(lower(r.available_text), lower(term)) > 0)'''
+                WHERE strpos(lower(''' + _BODY + '''), lower(term)) > 0)'''
             matched = self.archive.conn.execute('SELECT COUNT(*) ' + eligible + predicate,
                                                 (*params, list(terms))).fetchone()[0]
             rows = self.archive.conn.execute(

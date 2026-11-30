@@ -430,6 +430,75 @@ class CoachRepository:
             ).fetchone()
             return row[0] if row else None
 
+    def enqueue_derived_job(self, media, text: str, *, mode: str, now=None) -> str | None:
+        """Enqueue a media-derived message with its ORIGINAL Telegram source proof.
+
+        Must be called only after the media extraction became committed in the
+        same caller transaction. A derived transcript never replaces or falsifies
+        source_archive_revisions.available_text or its original checksum.
+        """
+        if mode not in {"direct", "auto_report"} or not isinstance(text,str) or not 0 < len(text) <= 4000:
+            raise ValueError("Unsupported derived media work")
+        if (media.chat_id, media.message_thread_id) != (self.chat_id, self.message_thread_id):
+            return None
+        with self.author_lock(media.author_user_id,require_enabled=False):
+            if not self.scope_enabled():
+                return None
+            permissions=self.permissions(media.author_user_id)
+            if not self._mode_allowed(permissions,mode):
+                return None
+            row=self.conn.execute(
+                """SELECT r.occurred_at FROM coach_media_jobs j
+                   JOIN source_archive_revisions r ON r.source_id=j.source_id
+                   JOIN source_archive_messages m
+                     ON m.chat_id=r.chat_id AND m.telegram_message_id=r.telegram_message_id
+                   WHERE j.source_id=%s AND j.status='completed'
+                     AND j.extracted_text=%s AND j.source_checksum=%s
+                     AND r.checksum=j.source_checksum AND r.source_status='active'
+                     AND m.latest_source_id=r.source_id AND NOT m.is_deleted
+                     AND r.chat_id=%s AND r.message_thread_id=%s AND r.author_user_id=%s
+                     AND r.telegram_message_id=%s""",
+                (media.source_id,text,media.checksum,self.chat_id,self.message_thread_id,
+                 media.author_user_id,media.telegram_message_id),
+            ).fetchone()
+            if not row:
+                return None
+            now=_now(now)
+            # Media processing may require a bounded amount of work but must
+            # never resurrect an old or withdrawn conversation.
+            if row[0] < now-timedelta(seconds=self.transient_ttl_seconds):
+                return None
+            key=(*self._key(media.author_user_id),media.telegram_message_id)
+            expires=now+timedelta(seconds=self.transient_ttl_seconds)
+            self.conn.execute(
+                """INSERT INTO coach_message_versions(
+                     chat_id,message_thread_id,author_user_id,telegram_message_id,
+                     telegram_update_id,revision_at,checksum,expires_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(chat_id,message_thread_id,author_user_id,telegram_message_id)
+                   DO NOTHING""",
+                (*key,media.telegram_update_id,row[0],media.checksum,expires),
+            )
+            matching=self.conn.execute(
+                """SELECT checksum,telegram_update_id FROM coach_message_versions
+                   WHERE chat_id=%s AND message_thread_id=%s AND author_user_id=%s
+                     AND telegram_message_id=%s""",key,
+            ).fetchone()
+            if matching!=(media.checksum,media.telegram_update_id):
+                return None
+            job_id=uuid4().hex
+            result=self.conn.execute(
+                """INSERT INTO coach_jobs(
+                     id,telegram_update_id,chat_id,message_thread_id,author_user_id,
+                     telegram_message_id,mode,current_text,source_checksum,source_id,
+                     consent_version,occurred_at,window_days,public_confirmed,created_at,expires_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,7,FALSE,%s,%s)
+                   ON CONFLICT(telegram_update_id) DO NOTHING RETURNING id""",
+                (job_id,media.telegram_update_id,*key,mode,text,media.checksum,
+                 media.source_id,permissions.version,row[0],now,expires),
+            ).fetchone()
+            return result[0] if result else None
+
     def claim_job(self, *, lease_seconds: int = 120, now=None) -> CoachJob | None:
         at = _now(now)
         with self.conn.transaction():

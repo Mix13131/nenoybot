@@ -346,11 +346,33 @@ class SourceArchiveRepository:
                 (message.source_id, message.chat_id, message.telegram_message_id,
                  message.revision_at, message.telegram_update_id),
             )
+            # A later edit invalidates any old generated media interpretation.
+            # Raw bytes were never retained, but the old derived text and file id
+            # must be physically scrubbed when its immutable source is superseded.
+            self.conn.execute(
+                """UPDATE coach_media_jobs SET extracted_text=NULL,file_id=NULL,caption=NULL,
+                       media_details='{}'::jsonb,status='cancelled',lease_token=NULL,lease_until=NULL,
+                       reason='superseded',finished_at=CURRENT_TIMESTAMP
+                   WHERE chat_id=%s AND telegram_message_id=%s
+                     AND source_id<>(
+                       SELECT latest_source_id FROM source_archive_messages
+                       WHERE chat_id=%s AND telegram_message_id=%s
+                     ) AND status<>'cancelled'""",
+                (message.chat_id,message.telegram_message_id,message.chat_id,message.telegram_message_id),
+            )
             return ArchiveCapture('archived', message.source_id, message.checksum, revision)
 
     def _purge(self, key: tuple[int, int, int], telegram_message_id: int | None = None) -> DeletionReceipt:
         message_filter = '' if telegram_message_id is None else ' AND telegram_message_id=%s'
         params = key if telegram_message_id is None else (*key, telegram_message_id)
+        self.conn.execute(
+            """UPDATE coach_media_jobs SET extracted_text=NULL,file_id=NULL,caption=NULL,
+                   media_details='{}'::jsonb,status='cancelled',
+                   lease_token=NULL,lease_until=NULL,reason='forgotten',
+                   finished_at=CURRENT_TIMESTAMP
+               WHERE chat_id=%s AND message_thread_id=%s AND author_user_id=%s""" + message_filter,
+            params,
+        )
         revisions = self.conn.execute(
             '''UPDATE source_archive_revisions
                SET available_text=NULL, media_reference='{}'::jsonb, checksum=NULL,

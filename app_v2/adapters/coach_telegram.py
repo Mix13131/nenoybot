@@ -10,7 +10,7 @@ from app_v2.adapters.telegram_archive import group_delivery_matches_thread
 
 
 _SAFE_TELEGRAM_METHODS = frozenset({
-    "sendMessage", "getMe", "setMySettings", "getChat", "getChatMember",
+    "sendMessage", "getMe", "getFile", "setMySettings", "getChat", "getChatMember",
     "getChatAdministrators", "getWebhookInfo", "setWebhook", "setMyCommands",
 })
 _SAFE_TELEGRAM_REASONS = frozenset({
@@ -24,6 +24,8 @@ _SAFE_TELEGRAM_REASONS = frozenset({
     "telegram_webhook_not_verified", "history_author_identity_unverified",
     "history_administrators_unverified", "history_author_not_in_verified_administrators",
     "telegram_commands_rejected",
+    "telegram_file_missing", "telegram_file_unavailable", "telegram_file_too_large",
+    "telegram_file_path_invalid", "telegram_file_download_failed",
 })
 
 
@@ -98,6 +100,49 @@ class CoachTelegramClient:
                 or not group_delivery_matches_thread(result, output.message_thread_id)):
             raise CoachTelegramError("telegram_result_unknown")
         return result
+
+    def download_file(self, file_id: str, *, max_bytes: int = 12_000_000) -> tuple[bytes, str]:
+        """GetFile -> bounded HTTPS download, never log token/path/response body.
+
+        The Bot API download ceiling is 20 MB. Only the Telegram-owned host is
+        contacted, redirects are refused and bytes are held in memory only.
+        """
+        import re
+        if not isinstance(file_id, str) or not 0 < len(file_id) <= 2048:
+            raise CoachTelegramError("telegram_file_missing")
+        if type(max_bytes) is not int or not 0 < max_bytes <= 20_000_000:
+            raise CoachTelegramError("telegram_file_too_large")
+        info = self._call("getFile", {"file_id": file_id})
+        if not isinstance(info, dict):
+            raise CoachTelegramError("telegram_file_unavailable")
+        size = info.get("file_size")
+        if size is not None and (type(size) is not int or size < 0 or size > max_bytes):
+            raise CoachTelegramError("telegram_file_too_large")
+        path = info.get("file_path")
+        if (not isinstance(path, str) or len(path) > 300 or
+                re.fullmatch(r"[A-Za-z0-9_./+-]+", path) is None or
+                path.startswith("/") or ".." in path or "//" in path):
+            raise CoachTelegramError("telegram_file_path_invalid")
+        try:
+            # iter_bytes has a cap even when Telegram omits file_size.
+            with self._client.stream(
+                "GET", f"https://api.telegram.org/file/bot{self._token}/{path}",
+                follow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    raise CoachTelegramError("telegram_file_download_failed")
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(data) + len(chunk) > max_bytes:
+                        raise CoachTelegramError("telegram_file_too_large")
+                    data.extend(chunk)
+            if not data:
+                raise CoachTelegramError("telegram_file_unavailable")
+            return bytes(data), path
+        except CoachTelegramError:
+            raise
+        except Exception:
+            raise CoachTelegramError("telegram_file_download_failed") from None
 
     def get_me(self) -> dict[str, Any]:
         result = self._call("getMe", {})

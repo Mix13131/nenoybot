@@ -11,12 +11,14 @@ from app_v2.adapters.postgres import connect
 from app_v2.coach_config import CoachConfig, load_coach_config
 from app_v2.domain.coach import SourceProof
 from app_v2.repositories.coach_budget_repo import CoachBudgetRepository
+from app_v2.repositories.coach_media_repo import CoachMediaRepository
 from app_v2.repositories.coach_dialogue_repo import CoachDialogueRepository
 from app_v2.repositories.coach_repo import CoachRepository, safe_decision_reason
 from app_v2.repositories.coach_scope_repo import CoachScopeRepository
 from app_v2.repositories.source_archive_repo import ArchivePermissionError, SourceArchiveRepository
 from app_v2.services.coach_ai import CoachAI, OpenAIResponsesProvider
 from app_v2.services.coach_engine import CoachEngine, CoachRequest
+from app_v2.services.coach_media import CoachMediaProcessor, MediaExtractor
 
 
 logger = logging.getLogger(__name__)
@@ -61,10 +63,10 @@ def _log_decision(mode: object, action: object, reason: object) -> None:
 
 class CoachWorker:
     def __init__(self, repo: CoachRepository, *, engine, sender, enabled=True, ai_enabled=True, dialogue=None,
-                 maintenance_enabled=True):
+                 maintenance_enabled=True, media=None):
         self.repo, self.engine, self.sender = repo, engine, sender
         self.enabled, self.ai_enabled = enabled, ai_enabled
-        self.dialogue = dialogue
+        self.dialogue, self.media = dialogue, media
         self.maintenance_enabled = maintenance_enabled
         self._next_maintenance = 0.0
 
@@ -96,7 +98,10 @@ class CoachWorker:
             return True
         job = self.repo.claim_job()
         if job is None:
-            return False
+            # Media extraction is independent of the delivery of normal text
+            # messages, and never runs on the webhook.
+            return bool(self.media is not None and self.enabled and self.ai_enabled
+                        and self.media.run_once())
         if not self.enabled or not self.repo.job_is_current(job):
             self.repo.fail_job(job, "feature_disabled_or_permission_changed")
             return True
@@ -163,9 +168,17 @@ def build_worker(conn, config: CoachConfig, topic: int, *, chat_id: int | None =
     dialogue = CoachDialogueRepository(conn, chat_id=chat, message_thread_id=topic,
                                        bot_user_id=config.bot_user_id,
                                        transient_ttl_seconds=config.transient_ttl_seconds)
-    return CoachWorker(repo, engine=engine,
-                       sender=sender or CoachTelegramClient(config.telegram_bot_token),
-                       enabled=config.enabled, ai_enabled=config.ai_enabled, dialogue=dialogue)
+    telegram=sender or CoachTelegramClient(config.telegram_bot_token)
+    media=None
+    if config.ai_enabled and config.enabled:
+        media=CoachMediaProcessor(
+            CoachMediaRepository(conn,chat_id=chat,message_thread_id=topic),
+            config=config,telegram=telegram,
+            extractor=MediaExtractor(config=config,provider=provider or OpenAIResponsesProvider(config.openai_api_key)),
+        )
+    return CoachWorker(repo, engine=engine, sender=telegram,
+                       enabled=config.enabled, ai_enabled=config.ai_enabled,
+                       dialogue=dialogue, media=media)
 
 
 class CoachWorkerPool:

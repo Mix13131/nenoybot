@@ -138,11 +138,14 @@ def inspect_status(config: CoachConfig) -> dict:
         jobs = conn.execute("SELECT mode,status,count(*) FROM coach_jobs GROUP BY mode,status ORDER BY mode,status").fetchall()
         outputs = conn.execute("SELECT status,count(*) FROM coaching_outputs GROUP BY status ORDER BY status").fetchall()
         source_count = conn.execute("SELECT count(*) FROM source_archive_revisions WHERE available_text IS NOT NULL").fetchone()[0]
+        media_rows = conn.execute("SELECT status,count(*) FROM coach_media_jobs GROUP BY status ORDER BY status").fetchall()
     return {"status": "ready", "enabled": config.enabled, "ai_enabled": config.ai_enabled,
             "topics": len(scopes), "groups": len({chat for chat, _ in scopes}),
             "group_mode": config.group_mode, "archive_policy": config.archive_policy,
             "jobs": [{"mode": x[0], "status": x[1], "count": x[2]} for x in jobs],
-            "outputs": [{"status": x[0], "count": x[1]} for x in outputs], "available_source_texts": source_count}
+            "outputs": [{"status": x[0], "count": x[1]} for x in outputs],
+            "media": [{"status": x[0], "count": x[1]} for x in media_rows],
+            "available_source_texts": source_count}
 
 
 def inspect_statistics(config: CoachConfig, *, since: datetime | None = None,
