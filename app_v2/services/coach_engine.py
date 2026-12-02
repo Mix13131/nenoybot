@@ -312,17 +312,134 @@ class CoachEngine:
             {'web_search_calls': getattr(result, 'web_search_calls', 0), 'verified_source_count': len(verified_sources)},
             messages=parts)
 
+    @staticmethod
+    def _union_evidence(previous: list[_Evidence], current: list[_Evidence]) -> list[_Evidence]:
+        # A later phase must not forget a source that influenced earlier search
+        # terms or analysis. A changed proof must not overwrite an earlier proof.
+        combined: dict[str, _Evidence] = {}
+        for item in (*previous, *current):
+            prior = combined.get(item.source_id)
+            if prior is not None and (prior.checksum != item.checksum
+                    or (prior.source is None) != (item.source is None)
+                    or (prior.source is not None and item.source is not None
+                        and prior.source.access_version != item.source.access_version)):
+                raise _Rejected('permission_or_source_changed')
+            combined[item.source_id] = item
+        return list(combined.values())
+
+    @staticmethod
+    def _refresh_context_coverage(coverage: dict, evidence: list[_Evidence]) -> None:
+        # Keep the SQL full-window denominators, but disclose the actual model
+        # selection after fitting. Never describe a dropped source as reviewed.
+        if coverage.get('since') is None or coverage.get('until') is None:
+            return
+        since, until = datetime.fromisoformat(coverage['since']), datetime.fromisoformat(coverage['until'])
+        durable = [e.source for e in evidence if e.source is not None]
+        selected = sum(since <= source.occurred_at < until for source in durable)
+        coverage.update(selected_sources=selected, provided_source_count=len(durable),
+                        supporting_sources_outside_window=len(durable)-selected,
+                        omitted_eligible_sources=max(0, coverage['eligible_text_sources_in_window']-selected),
+                        selected_imported_snapshots=sum(source.source_origin == 'historical_import'
+                                                        for source in durable))
+
+    @staticmethod
+    def _drop_context_source(request: CoachRequest, evidence: list[_Evidence],
+                             memory: list[dict], conversation: list[dict]) -> bool:
+        track = request.mode in {'track', 'weekly_review'}
+        current_id = request.source_id or 'current:' + request.operation_id
+        removable = [i for i, item in enumerate(evidence) if track or item.source_id != current_id]
+        if len(evidence) <= 1 or not removable:
+            return False
+        if track:
+            # Remove supporting context outside the requested period first.
+            # Inside the window preserve the oldest/newest representatives as
+            # long as possible, dropping densely spaced interior time points.
+            since, until = request.now - timedelta(days=request.days), request.now + timedelta(seconds=1)
+            def occurred(i: int) -> datetime:
+                return evidence[i].source.occurred_at if evidence[i].source else request.now
+            ordered = sorted(removable, key=lambda i: (occurred(i), i))
+            outside = [i for i in ordered if not since <= occurred(i) < until]
+            if outside:
+                drop = outside[0]
+            elif len(ordered) > 2:
+                drop = min(range(1, len(ordered)-1), key=lambda j: (
+                    min(occurred(ordered[j])-occurred(ordered[j-1]),
+                        occurred(ordered[j+1])-occurred(ordered[j])), j))
+                drop = ordered[drop]
+            else:
+                drop = ordered[0]
+        else:
+            # The selector has already ranked history by search relevance;
+            # keep recent dialogue and cards with their original proofs.
+            referenced = {ref['source_id'] for entry in (*memory, *conversation)
+                          for ref in entry['source_refs']}
+            unreferenced = [i for i in removable if evidence[i].source_id not in referenced]
+            drop = (unreferenced or removable)[-1]
+        del evidence[drop]
+        available = {item.source_id: item.checksum for item in evidence}
+        def supported(entry: dict) -> bool:
+            return all(available.get(ref['source_id']) == ref['checksum'] for ref in entry['source_refs'])
+        memory[:] = [entry for entry in memory if supported(entry)]
+        conversation[:] = [entry for entry in conversation if supported(entry)]
+        return True
+
+    def _fit_context(self, request: CoachRequest, *, phase: str, evidence: list[_Evidence],
+                     coverage: dict, memory: list[dict], conversation: list[dict],
+                     schema: dict, messages_for: Callable[[], list[dict]]) -> tuple[list[dict], bool]:
+        estimate = getattr(self.ai, 'estimate_request', None)
+        if not callable(estimate):
+            # Synthetic/injected gateways without a preflight have no sizing
+            # contract. The production gateway always supplies one.
+            return messages_for(), False
+        initial_bound = None
+        original_sources = len(evidence)
+        original_turns = len(conversation)
+        original_cards = len(memory)
+        while True:
+            messages = messages_for()
+            try:
+                sizing = estimate(messages=messages, schema=schema)
+            except CoachAIConfigurationError as exc:
+                if exc.input_upper_bound is None or exc.max_input_tokens is None:
+                    print(json.dumps({'event': 'coach_context_rejected', 'phase': phase,
+                                      'reason': 'invalid_configuration'}), flush=True)
+                    raise
+                if initial_bound is None:
+                    initial_bound = exc.input_upper_bound
+                if self._drop_context_source(request, evidence, memory, conversation):
+                    coverage['omitted_context_sources'] = coverage.get('omitted_context_sources', 0) + 1
+                elif conversation:
+                    del conversation[0]
+                elif memory:
+                    memory.pop()
+                else:
+                    print(json.dumps({'event': 'coach_context_rejected', 'phase': phase,
+                                      'reason': 'mandatory_context_over_limit',
+                                      'input_upper_bound': exc.input_upper_bound,
+                                      'max_input_tokens': exc.max_input_tokens}), flush=True)
+                    raise
+                coverage['context_budget_limited'] = True
+                self._refresh_context_coverage(coverage, evidence)
+                continue
+            if initial_bound is not None:
+                print(json.dumps({'event': 'coach_context_fit', 'phase': phase,
+                                  'initial_input_upper_bound': initial_bound,
+                                  'final_input_upper_bound': sizing['input_upper_bound'],
+                                  'max_input_tokens': sizing['max_input_tokens'],
+                                  'original_sources': original_sources, 'selected_sources': len(evidence),
+                                  'original_turns': original_turns, 'selected_turns': len(conversation),
+                                  'original_cards': original_cards, 'selected_cards': len(memory)}), flush=True)
+            return messages, initial_bound is not None
+
     def _call(self, request: CoachRequest, version: int, evidence: list[_Evidence],
               *, phase: str, prompt: str, schema: dict, coverage: dict,
-              memory: list[dict] | None = None, conversation: list[dict] | None = None) -> dict:
-        if not self._check(request, version, evidence):
+              provenance: list[_Evidence], memory: list[dict] | None = None,
+              conversation: list[dict] | None = None) -> dict:
+        if not self._check(request, version, self._union_evidence(provenance, evidence)):
             raise _Rejected('permission_or_source_changed')
         operation = 'coach:' + hashlib.sha256(request.operation_id.encode()).hexdigest() + ':' + request.mode + ':' + phase
-        payload = {'mode': request.mode, 'phase': phase, 'sources': [e.data() for e in evidence],
-                   'current_source_id': request.source_id or 'current:' + request.operation_id,
-                   'coverage': coverage, 'requested_window_days': request.days,
-                   'source_backed_memory': memory or [], 'conversation': conversation or [],
-                   'output_byte_budget': self.max_response_bytes}
+        memory = memory if memory is not None else []
+        conversation = conversation if conversation is not None else []
         system_prompt = (_PROMPTS / prompt).read_text()
         if phase == 'assessment_review':
             system_prompt += (
@@ -343,13 +460,25 @@ class CoachEngine:
             )
         if self.display_name:
             system_prompt = 'Твоё имя: ' + json.dumps(self.display_name, ensure_ascii=False) + '.\n' + system_prompt
+        def messages_for() -> list[dict]:
+            payload = {'mode': request.mode, 'phase': phase, 'sources': [e.data() for e in evidence],
+                       'current_source_id': request.source_id or 'current:' + request.operation_id,
+                       'coverage': coverage, 'requested_window_days': request.days,
+                       'source_backed_memory': memory, 'conversation': conversation,
+                       'output_byte_budget': self.max_response_bytes}
+            return [{'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
+        messages, trimmed = self._fit_context(request, phase=phase, evidence=evidence, coverage=coverage,
+                                             memory=memory, conversation=conversation, schema=schema,
+                                             messages_for=messages_for)
+        shown = self._union_evidence(provenance, evidence)
+        if trimmed and not self._check(request, version, shown):
+            raise _Rejected('permission_or_source_changed')
+        provenance[:] = shown
         result = self.ai.request_json(
-            operation_id=operation, purpose=phase,
-            messages=[{'role': 'system', 'content': system_prompt},
-                      {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
-            schema=schema,
+            operation_id=operation, purpose=phase, messages=messages, schema=schema,
         )
-        if not self._check(request, version, evidence):
+        if not self._check(request, version, provenance):
             raise _Rejected('permission_or_source_changed')
         try:
             self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index', 'assessment_review'})
@@ -649,6 +778,8 @@ class CoachEngine:
             indices[index] = len(rendered) - 1
         if track:
             notes = [_GAPS[gap] for gap in data['gaps']]
+            if coverage.get('context_budget_limited'):
+                notes.append('Из-за размера контекста в модель передана ограниченная выборка. Архив не изменён.')
             experiment_cards = [c for c in (memory or []) if c.get('status') in _EXPERIMENT_LABELS]
             if experiment_cards:
                 notes.append('Статусы выбранных экспериментов на момент разбора:')
@@ -721,6 +852,7 @@ class CoachEngine:
         coverage = selection.disclosure()
         memory: list[dict] = []
         conversation: list[dict] = []
+        provenance: list[_Evidence] = []
         try:
             if permissions.historical_inference and permissions.retain_source:
                 conversation = self._conversation_context(request, evidence)
@@ -756,7 +888,7 @@ class CoachEngine:
                     assessed = self._call(request, permissions.version, evidence,
                         phase='index' if request.mode == 'index' else 'assessment',
                         prompt='coach_assessment.md', schema=ASSESSMENT_SCHEMA,
-                        coverage=coverage, conversation=conversation)
+                        coverage=coverage, provenance=provenance, conversation=conversation)
                 except _Rejected as exc:
                     if request.mode != 'auto_report' or str(exc) != 'model_flagged_sensitive_content':
                         raise
@@ -765,9 +897,9 @@ class CoachEngine:
                     # still flags the material, the original safety refusal stands.
                     assessed = self._call(request, permissions.version, evidence,
                         phase='assessment_review', prompt='coach_assessment.md',
-                        schema=ASSESSMENT_SCHEMA, coverage=coverage,
+                        schema=ASSESSMENT_SCHEMA, coverage=coverage, provenance=provenance,
                         conversation=conversation)
-                indexed = self._persist_facts(request, permissions, evidence, assessed)
+                indexed = self._persist_facts(request, permissions, provenance, assessed)
                 if request.mode == 'index':
                     return silence('indexed_without_publication', version=permissions.version,
                                    structured={'facts_indexed': indexed})
@@ -804,11 +936,13 @@ class CoachEngine:
                     current_checksum=request.source_checksum, reason='no_authorized_evidence',
                     structured={'coverage': coverage}, messages=(text,))
             track = request.mode in {'track', 'weekly_review'}
+            # Even an omitted memory card may prohibit reoffering an experiment.
+            known_memory = list(memory)
             try:
                 generated = self._call(request, permissions.version, evidence,
                     phase='track' if request.mode == 'track' else 'review' if track else 'generation',
                     prompt='coach_track.md' if track else 'coach_reply.md',
-                    schema=RESPONSE_SCHEMA, coverage=coverage, memory=memory, conversation=conversation)
+                    schema=RESPONSE_SCHEMA, coverage=coverage, provenance=provenance, memory=memory, conversation=conversation)
             except _Rejected as exc:
                 if (request.mode not in {'auto_report', 'direct'} or
                         str(exc) not in {'first_time_requires_explicit_self_report',
@@ -818,22 +952,22 @@ class CoachEngine:
                 # relax source validation or the final publication guard.
                 generated = self._call(request, permissions.version, evidence,
                     phase='generation_review', prompt='coach_reply.md',
-                    schema=RESPONSE_SCHEMA, coverage=coverage,
+                    schema=RESPONSE_SCHEMA, coverage=coverage, provenance=provenance,
                     memory=memory, conversation=conversation)
-            if not self._check(request, permissions.version, evidence):
+            if not self._check(request, permissions.version, provenance):
                 raise _Rejected('permission_or_source_changed')
-            self._persist_facts(request, permissions, evidence, generated)
+            self._persist_facts(request, permissions, provenance, generated)
             if generated['action'] == 'SILENCE':
                 return silence('generated_silence', version=permissions.version)
-            dependencies = self._dependencies(evidence)
+            dependencies = self._dependencies(provenance)
             for experiment in generated['experiments']:
                 if any(c.get('status') in _EXPERIMENT_LABELS and
                        ' '.join(c['summary'].casefold().split()) == ' '.join(experiment['instruction'].casefold().split())
-                       for c in memory):
+                       for c in known_memory):
                     raise _Rejected('known_experiment_must_not_be_reoffered')
             messages, indices = self._render(generated, evidence, coverage, track=track, memory=memory)
             links_by_id: dict[str, int] = {}
-            if (request.originating_job is not None and dependencies and all(e.source is not None for e in evidence)
+            if (request.originating_job is not None and dependencies and all(e.source is not None for e in provenance)
                     and permissions.retain_source and permissions.historical_inference):
                 for experiment in generated['experiments']:
                     identifier = self.state.save_experiment(
@@ -850,7 +984,7 @@ class CoachEngine:
                 dependencies, request.source_checksum, permissions.version, 'source_backed_decision',
                 links[0][0] if links else None,
                 {'coverage': coverage, 'result': generated, 'conversation_turns': len(conversation),
-                 'all_provided_source_ids': [e.source_id for e in evidence]},
+                 'all_provided_source_ids': [e.source_id for e in provenance]},
                 messages=messages, experiment_links=links)
         except _AI_FAILURES as exc:
             return silence(type(exc).__name__, version=permissions.version)
