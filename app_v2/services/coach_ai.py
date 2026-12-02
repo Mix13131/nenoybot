@@ -28,7 +28,12 @@ from app_v2.repositories.coach_budget_repo import (
 
 
 class CoachAIConfigurationError(ValueError):
-    pass
+    def __init__(self, message: str = '', *, input_upper_bound: int | None = None,
+                 max_input_tokens: int | None = None) -> None:
+        super().__init__(message)
+        # Numeric, content-free details identify only the recoverable size error.
+        self.input_upper_bound = input_upper_bound
+        self.max_input_tokens = max_input_tokens
 
 
 class CoachAIError(RuntimeError):
@@ -186,7 +191,9 @@ class CoachAI:
         # Provider usage beyond the configured bound trips the monetary breaker.
         upper_bound = 4 * len(raw_bytes) + 4096 + 128 * len(messages)
         if upper_bound > self.config.max_input_tokens:
-            raise CoachAIConfigurationError('Request exceeds the configured conservative input-token bound')
+            raise CoachAIConfigurationError(
+                'Request exceeds the configured conservative input-token bound',
+                input_upper_bound=upper_bound, max_input_tokens=self.config.max_input_tokens)
         frozen_payload = json.loads(canonical)
         return frozen_payload['messages'], frozen_payload['schema'], canonical, upper_bound
 
