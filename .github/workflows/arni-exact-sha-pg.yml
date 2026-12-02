@@ -1,0 +1,40 @@
+name: Arni exact-SHA PostgreSQL verification
+on:
+  push:
+    branches: ['verify/arni-context-pg-20261202']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nenoy_test
+          POSTGRES_PASSWORD: nenoy_test
+          POSTGRES_DB: nenoy_v2_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nenoy_test -d nenoy_v2_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 'e89dc37848348909fd96ab564786b7bd44a39363'
+          persist-credentials: false
+      - name: Verify exact candidate SHA
+        run: test "$(git rev-parse HEAD)" = "e89dc37848348909fd96ab564786b7bd44a39363" && git log -1 --format='%H %s'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Full v2 regression with isolated PostgreSQL
+        env:
+          NENOY_V2_ENV: test
+          NENOY_V2_TEST_DATABASE_URL: postgresql://nenoy_test:nenoy_test@127.0.0.1:5432/nenoy_v2_test
+        run: python -m pytest tests_v2 -q --tb=short -r s
