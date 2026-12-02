@@ -452,7 +452,11 @@ class CoachEngine:
             )
         if phase == 'generation_review':
             system_prompt += (
-                '\nПредыдущий вариант не прошёл проверку фактов. '
+                '\nПредыдущий вариант не прошёл проверку фактов. Сформируй ответ заново. '
+                'Каждая цитата в facts должна быть точной подстрокой text соответствующего sources. '
+                'Не цитируй ответы помощника или пересказ памяти как слова участника. '
+                'Если реплика — обычная реакция или уточнение, не извлекай искусственные факты: '
+                'facts=[] допустим; ответь естественно без неподтверждённых исторических утверждений. '
                 'Не утверждай «впервые» без точной цитаты первого опыта автора; '
                 'не утверждай повторяемость без двух независимых эпизодов. '
                 'Если сведений нет, сформулируй обычный полезный вопрос или '
@@ -946,10 +950,13 @@ class CoachEngine:
             except _Rejected as exc:
                 if (request.mode not in {'auto_report', 'direct'} or
                         str(exc) not in {'first_time_requires_explicit_self_report',
-                                         'recurrence_requires_independent_episodes'}):
+                                         'recurrence_requires_independent_episodes',
+                                         'fact_is_not_an_exact_source_quote'}):
                     raise
                 # One fresh paid operation, not a hidden provider retry. Never
                 # relax source validation or the final publication guard.
+                print(json.dumps({'event': 'coach_generation_review',
+                                  'mode': request.mode, 'reason': str(exc)}), flush=True)
                 generated = self._call(request, permissions.version, evidence,
                     phase='generation_review', prompt='coach_reply.md',
                     schema=RESPONSE_SCHEMA, coverage=coverage, provenance=provenance,
