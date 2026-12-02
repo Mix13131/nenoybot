@@ -147,6 +147,26 @@ RESPONSE_SCHEMA = _obj({**_BASE_PROPERTIES,
     'gaps': {'type': 'array', 'items': {'type': 'string', 'enum': list(_GAPS)}, 'maxItems': 3},
 })
 TRACK_SCHEMA = RESPONSE_SCHEMA
+# One first-pass result: either a complete ordinary reply or validated
+# assessment data for the existing historical analysis. Never a third routing call.
+DIRECT_ROUTE_SCHEMA = _obj({
+    **RESPONSE_SCHEMA['properties'],
+    'route': {'type': 'string', 'enum': ['DIALOGUE', 'ANALYSIS']},
+    'search_terms': ASSESSMENT_SCHEMA['properties']['search_terms'],
+})
+_DIRECT_ROUTE_FALLBACK = frozenset({
+    'invalid_response_shape', 'invalid_response_value_type', 'invalid_dialogue_action',
+    'invalid_claim_flag', 'invalid_facts', 'invalid_fact', 'invalid_search_terms',
+    'invalid_source_ref', 'unprovided_source_ref', 'source_refs_required',
+    'fact_is_not_an_exact_source_quote', 'response_text_required',
+})
+_DIRECT_CONTEXT_BYTES = 8000
+# Explicitly requested historical/report analysis keeps the established path.
+_EXPLICIT_ANALYSIS = re.compile(
+    r'\b(?:оцени|разбери|проанализируй|анализируй|сделай\s+разбор|подведи\s+итоги)\b'
+    r'[^\n]{0,100}\b(?:отч[её]т\w*|истори\w*|поведени\w*|период\w*|недел\w*|месяц\w*|результат\w*)\b',
+    re.I,
+)
 _WEB_SCHEMA = _obj({
     'answer': {'type': 'string'},
     'verified': {'type': 'boolean'},
@@ -196,12 +216,15 @@ def _text(value: object, limit: int) -> str:
 class CoachEngine:
     def __init__(self, *, archive, state, ai, selector=None,
                  max_response_bytes: int = 65536, conversation_max_bytes: int = 12000,
-                 display_name: str | None = None) -> None:
+                 display_name: str | None = None, direct_router_enabled: bool = False) -> None:
         if (type(max_response_bytes) is not int or not 4096 <= max_response_bytes <= 1048576
                 or type(conversation_max_bytes) is not int or not 0 <= conversation_max_bytes <= 65536):
             raise ValueError('Explicit bounded input/output byte budgets are required')
         self.archive, self.state, self.ai = archive, state, ai
         self.display_name = display_name
+        if type(direct_router_enabled) is not bool:
+            raise ValueError("Explicit direct router switch required")
+        self.direct_router_enabled = direct_router_enabled
         self.selector = selector or CoachSourceSelector(archive)
         self.max_response_bytes, self.conversation_max_bytes = max_response_bytes, conversation_max_bytes
 
@@ -485,10 +508,91 @@ class CoachEngine:
         if not self._check(request, version, provenance):
             raise _Rejected('permission_or_source_changed')
         try:
-            self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index', 'assessment_review'})
+            if phase == 'direct_route':
+                self._validate_direct_route(result.parsed, evidence)
+            else:
+                self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index', 'assessment_review'})
         except (TypeError, KeyError, AttributeError) as exc:
             raise _Rejected('invalid_response_value_type') from exc
         return result.parsed
+
+    def _validate_direct_route(self, data: object, evidence: list[_Evidence]) -> None:
+        # A safety refusal never becomes a reason to run another route.
+        if isinstance(data, dict) and isinstance(data.get('risk_flags'), list) and data['risk_flags']:
+            raise _Rejected('model_flagged_sensitive_content')
+        if not isinstance(data, dict) or set(data) != set(DIRECT_ROUTE_SCHEMA['properties']):
+            raise _Rejected('invalid_response_shape')
+        if len(json.dumps(data, ensure_ascii=False).encode('utf-8')) > self.max_response_bytes:
+            raise _Rejected('response_byte_budget_exceeded')
+        if data['route'] == 'DIALOGUE':
+            # Ordinary dialogue cannot create derived behavioural facts, patterns
+            # or experiments. Requests that need them belong to ANALYSIS.
+            if (data['action'] != 'RESPOND' or data['facts'] != [] or data['hypotheses'] != []
+                    or data['experiments'] != [] or data['search_terms'] != [] or data['gaps'] != []
+                    or data['first_time_claim'] is not False or data['recurring_claim'] is not False):
+                raise _Rejected('invalid_dialogue_action')
+            result = {key: data[key] for key in RESPONSE_SCHEMA['properties']}
+            self._validate(result, evidence, extraction=False)
+        elif data['route'] == 'ANALYSIS':
+            if (data['action'] != 'SILENCE' or data['messages'] != []
+                    or data['experiments'] != [] or data['gaps'] != []):
+                raise _Rejected('invalid_dialogue_action')
+            result = {key: data[key] for key in ASSESSMENT_SCHEMA['properties']}
+            self._validate(result, evidence, extraction=True)
+            data.update(result)
+        else:
+            raise _Rejected('invalid_dialogue_action')
+
+    @staticmethod
+    def _compact_direct_context(request: CoachRequest, evidence: list[_Evidence],
+                                conversation: list[dict]) -> tuple[list[_Evidence], list[dict], list[_Evidence]]:
+        # Original turns have already been checked against the exact author,
+        # topic, latest source versions and permissions. Assistant text is
+        # context, NOT evidence of a user's action. Keep its original proof
+        # dependencies locally without duplicating every historical body in AI.
+        current_id = request.source_id or 'current:' + request.operation_id
+        by_id = {item.source_id: item for item in evidence}
+        model_ids = {current_id}
+        dependencies = {current_id}
+        turns, used = [], 0
+        for turn in reversed(conversation):
+            refs = {ref['source_id']: ref['checksum'] for ref in turn['source_refs']}
+            if not refs or any(key not in by_id or by_id[key].checksum != checksum
+                               for key, checksum in refs.items()):
+                continue
+            model_turn = dict(turn)
+            if turn['role'] == 'assistant':
+                model_turn['source_refs'] = []
+                shown = set()
+            else:
+                shown = set(refs) - model_ids
+            cost = len(json.dumps(model_turn, ensure_ascii=False).encode('utf-8'))
+            cost += sum(len(json.dumps(by_id[key].data(), ensure_ascii=False).encode('utf-8'))
+                        for key in shown)
+            if used + cost > _DIRECT_CONTEXT_BYTES:
+                continue
+            used += cost
+            turns.append(model_turn)
+            model_ids.update(shown)
+            dependencies.update(refs)
+        return ([item for item in evidence if item.source_id in model_ids],
+                list(reversed(turns)),
+                [item for item in evidence if item.source_id in dependencies])
+
+    def _route_direct(self, request: CoachRequest, version: int, evidence: list[_Evidence],
+                      conversation: list[dict], provenance: list[_Evidence]) -> tuple[dict, list[_Evidence], list[dict], dict]:
+        compact, turns, dependencies = self._compact_direct_context(request, evidence, conversation)
+        provenance[:] = self._union_evidence(provenance, dependencies)
+        coverage = CoachSourceSelection().disclosure()
+        coverage['selection_strategy'] = 'recent_authorized_dialogue'
+        coverage['recent_context_limited'] = len(turns) < len(conversation)
+        result = self._call(request, version, compact, phase='direct_route',
+                            prompt='coach_direct_route.md', schema=DIRECT_ROUTE_SCHEMA,
+                            coverage=coverage, provenance=provenance, conversation=turns)
+        print(json.dumps({'event': 'coach_execution_route', 'mode': 'direct',
+                          'route': result['route'], 'sources': len(compact),
+                          'turns': len(turns)}), flush=True)
+        return result, compact, turns, coverage
 
     @staticmethod
     def _refs(value: object, sources: dict[str, _Evidence], *, allow_empty: bool = False) -> list[str]:
@@ -888,21 +992,54 @@ class CoachEngine:
             if request.mode not in {'track', 'weekly_review'}:
                 if not evidence:
                     return silence('no_current_text', version=permissions.version)
-                try:
-                    assessed = self._call(request, permissions.version, evidence,
-                        phase='index' if request.mode == 'index' else 'assessment',
-                        prompt='coach_assessment.md', schema=ASSESSMENT_SCHEMA,
-                        coverage=coverage, provenance=provenance, conversation=conversation)
-                except _Rejected as exc:
-                    if request.mode != 'auto_report' or str(exc) != 'model_flagged_sensitive_content':
-                        raise
-                    # A model-generated risk label is fallible. One independently
-                    # accounted second opinion may clear a false positive. If it
-                    # still flags the material, the original safety refusal stands.
-                    assessed = self._call(request, permissions.version, evidence,
-                        phase='assessment_review', prompt='coach_assessment.md',
-                        schema=ASSESSMENT_SCHEMA, coverage=coverage, provenance=provenance,
-                        conversation=conversation)
+                assessed = None
+                if (self.direct_router_enabled and request.mode == 'direct'
+                        and not _EXPLICIT_ANALYSIS.search(request.current_text)):
+                    try:
+                        routed, compact, turns, route_coverage = self._route_direct(
+                            request, permissions.version, evidence, conversation, provenance)
+                    except _Rejected as exc:
+                        if str(exc) not in _DIRECT_ROUTE_FALLBACK:
+                            raise
+                        # One normal assessment, not an unrestricted router retry.
+                        # All sources seen by the rejected route stay dependencies.
+                        print(json.dumps({'event': 'coach_execution_route', 'mode': 'direct',
+                                          'route': 'LEGACY_FALLBACK', 'reason': str(exc)}), flush=True)
+                    else:
+                        if routed['route'] == 'DIALOGUE':
+                            if not self._check(request, permissions.version, provenance):
+                                raise _Rejected('permission_or_source_changed')
+                            generated = {key: routed[key] for key in RESPONSE_SCHEMA['properties']}
+                            messages, _ = self._render(generated, compact, route_coverage, track=False)
+                            return CoachDecision('RESPOND', '\n\n'.join(messages),
+                                self._dependencies(provenance), request.source_checksum, permissions.version,
+                                'source_backed_decision',
+                                structured={'coverage': route_coverage, 'result': generated,
+                                            'execution_route': 'dialogue', 'conversation_turns': len(turns),
+                                            'all_provided_source_ids': [e.source_id for e in provenance]},
+                                messages=messages)
+                        # Reuse the validated router assessment: ANALYSIS still
+                        # needs just two normal AI operations, not router+two.
+                        assessed = {key: routed[key] for key in ASSESSMENT_SCHEMA['properties']}
+                elif self.direct_router_enabled and request.mode == 'direct':
+                    print(json.dumps({'event': 'coach_execution_route', 'mode': 'direct',
+                                      'route': 'EXPLICIT_ANALYSIS'}), flush=True)
+                if assessed is None:
+                    try:
+                        assessed = self._call(request, permissions.version, evidence,
+                            phase='index' if request.mode == 'index' else 'assessment',
+                            prompt='coach_assessment.md', schema=ASSESSMENT_SCHEMA,
+                            coverage=coverage, provenance=provenance, conversation=conversation)
+                    except _Rejected as exc:
+                        if request.mode != 'auto_report' or str(exc) != 'model_flagged_sensitive_content':
+                            raise
+                        # A model-generated risk label is fallible. One independently
+                        # accounted second opinion may clear a false positive. If it
+                        # still flags the material, the original safety refusal stands.
+                        assessed = self._call(request, permissions.version, evidence,
+                            phase='assessment_review', prompt='coach_assessment.md',
+                            schema=ASSESSMENT_SCHEMA, coverage=coverage, provenance=provenance,
+                            conversation=conversation)
                 indexed = self._persist_facts(request, permissions, provenance, assessed)
                 if request.mode == 'index':
                     return silence('indexed_without_publication', version=permissions.version,
