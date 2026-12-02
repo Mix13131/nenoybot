@@ -25,10 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 'e89dc37848348909fd96ab564786b7bd44a39363'
+          ref: '1c58a096a878d5042a3d6fc2788d030e313747bc'
           persist-credentials: false
       - name: Verify exact candidate SHA
-        run: test "$(git rev-parse HEAD)" = "e89dc37848348909fd96ab564786b7bd44a39363" && git log -1 --format='%H %s'
+        run: test "$(git rev-parse HEAD)" = "1c58a096a878d5042a3d6fc2788d030e313747bc" && git log -1 --format='%H %s'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
