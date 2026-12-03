@@ -43,6 +43,7 @@ class CoachConfig:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     ai_timeout_seconds: int = 40
+    direct_router_enabled: bool = False
 
     @property
     def scope_configured(self) -> bool:
@@ -208,6 +209,7 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
         max_input_tokens=_integer(env, "COACH_AI_MAX_INPUT_TOKENS", maximum=500_000),
         max_output_tokens=_integer(env, "COACH_AI_MAX_OUTPUT_TOKENS", maximum=32_000),
         ai_timeout_seconds=_integer(env, "COACH_AI_TIMEOUT_SECONDS", maximum=60, default=40),
+        direct_router_enabled=_bool(env, "COACH_DIRECT_ROUTER_ENABLED"),
     )
     if environment == "production" or enabled:
         required = {

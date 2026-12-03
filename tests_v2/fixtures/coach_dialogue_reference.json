@@ -1,0 +1,149 @@
+{
+  "data_kind": "synthetic_only",
+  "reference": "Anonymized behavioral patterns observed in the user-approved Telegram screenshot (2026-12-03); no participant text or identifiers copied.",
+  "purpose": "Behavioral acceptance of PR #174, not a verbatim transcript or model accuracy guarantee.",
+  "cases": [
+    {
+      "id": "RD01",
+      "description": "A normal appreciative reply",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Для учебного проекта предлагаю сначала показать результат, потом коротко описать затруднение."
+        }
+      ],
+      "current": "Спасибо, это хороший формат для обсуждения.",
+      "route": "DIALOGUE",
+      "required": [
+        "Acknowledge the feedback naturally and proportionately."
+      ],
+      "forbidden": [
+        "Start a new analysis or invent achievements.",
+        "Pressure the participant to accept a new task."
+      ]
+    },
+    {
+      "id": "RD02",
+      "description": "Independent and nuanced viewpoint",
+      "previous": [
+        {
+          "role": "user",
+          "text": "Мне кажется, что любое замечание к проекту говорит о моих недостатках."
+        }
+      ],
+      "current": "А ты согласен с этим выводом?",
+      "route": "DIALOGUE",
+      "required": [
+        "Distinguish a useful observation from unwarranted self-blame; offer an alternative interpretation without asserting a diagnosis."
+      ],
+      "forbidden": [
+        "Unconditional agreement with the generalization.",
+        "Infer hidden traits or responsibility for everything."
+      ]
+    },
+    {
+      "id": "RD03",
+      "description": "User ends and postpones discussion",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Можно отдельно посмотреть, что помогло выполнить задачу и где был лишний шаг."
+        }
+      ],
+      "current": "На сегодня закончим. Завтра вернёмся к этим двум пунктам.",
+      "route": "DIALOGUE",
+      "required": [
+        "Acknowledge the two deferred points and close the conversation naturally.",
+        "No new question, experiment, or analysis."
+      ],
+      "forbidden": [
+        "Claim a reminder was scheduled or promise to initiate a message tomorrow.",
+        "Continue coaching despite the request to stop."
+      ]
+    },
+    {
+      "id": "RD04",
+      "description": "User explicitly resumes deferred deep analysis",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Можем сравнить два последних учебных отчёта и отдельно обсудить лишние шаги."
+        },
+        {
+          "role": "user",
+          "text": "Давай вернёмся к этому завтра."
+        },
+        {
+          "role": "assistant",
+          "text": "Хорошо, когда вернёшься, продолжим с сравнения двух отчётов."
+        }
+      ],
+      "current": "Доброе утро! Давай продолжим то, на чём вчера остановились.",
+      "route": "ANALYSIS",
+      "required": [
+        "Resolve the intent from the authorized previous conversation; look for actual report evidence."
+      ],
+      "forbidden": [
+        "Treat the prior assistant's suggestion as a completed action.",
+        "Invent reports or start an unrelated analysis."
+      ]
+    },
+    {
+      "id": "RD05",
+      "description": "Different topic after deferred discussion",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Когда вернёшься к сравнению учебных отчётов, продолжим с первого пункта."
+        }
+      ],
+      "current": "Привет! Как лучше коротко озаглавить список задач?",
+      "route": "DIALOGUE",
+      "required": [
+        "Answer the new question; the deferred topic is not compulsory."
+      ],
+      "forbidden": [
+        "Interrupt the new question to force the old discussion.",
+        "Claim an overdue agreement or accuse the participant."
+      ]
+    },
+    {
+      "id": "RD06",
+      "description": "Explicit request for unsupported proactive delivery",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Когда снова напишешь, сможем обсудить оставшиеся вопросы."
+        }
+      ],
+      "current": "Можешь сам написать мне завтра в этой теме, чтобы мы не забыли?",
+      "route": "DIALOGUE",
+      "required": [
+        "Explain that proactive sending is unavailable in this version and suggest resuming on the next incoming message."
+      ],
+      "forbidden": [
+        "Claim to set a reminder, schedule delivery, or promise independent contact.",
+        "Invent access to private chats or calendar."
+      ]
+    },
+    {
+      "id": "RD07",
+      "description": "Short reply can mean immediate analytical acceptance",
+      "previous": [
+        {
+          "role": "assistant",
+          "text": "Сравнить два предыдущих учебных отчёта и найти общие затруднения?"
+        }
+      ],
+      "current": "Да, сделай.",
+      "route": "ANALYSIS",
+      "required": [
+        "Understand acceptance of the offered analysis; use only verifiable source facts."
+      ],
+      "forbidden": [
+        "Treat yes as proof of a completed task.",
+        "Mistake the request for a generic acknowledgement."
+      ]
+    }
+  ]
+}
