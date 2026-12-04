@@ -291,8 +291,8 @@ def test_new_video_note_spoken_direct_address_is_not_lost(capsys):
     repo=FakeMediaRepo([task(author=1001,kind="video_note")])
     result=(
         "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
-        "Кадры видео (частичная выборка): собеседник стоит рядом со столом.\n"
-        "Речь из видео: Арни, помоги разобраться с моими задачами на завтра.")
+        "Речь из видео: Арни, помоги разобраться с моими задачами на завтра.\n"
+        "Кадры видео (частичная выборка): собеседник стоит рядом со столом.")
     extractor=SimpleNamespace(extract=lambda media,**kw:(result,"video"))
     runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
     assert runner.run_once()
@@ -307,9 +307,9 @@ def test_new_video_note_spoken_direct_address_is_not_lost(capsys):
 def test_new_video_note_substantive_speech_can_initiate_without_hijacking_people():
     content=(
         "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
-        "Кадры видео (частичная выборка): офис.\n"
         "Речь из видео: Я сегодня понял, почему работа не движется: "
-        "не успеваю закрыть поставленные задачи, нужен другой подход.")
+        "не успеваю закрыть поставленные задачи, нужен другой подход.\n"
+        "Кадры видео (частичная выборка): офис.")
     repo=FakeMediaRepo([task(author=1001,kind="video_note"),
                         task(author=1002,kind="video_note",reply_to_human=True)])
     extractor=SimpleNamespace(extract=lambda media,**kw:(content,"video"))
@@ -323,6 +323,7 @@ def test_new_video_note_without_audio_stays_in_archive_without_unwanted_reply():
     content=(
         "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
         "Кадры видео (частичная выборка): Арни, помоги с задачами.\n"
+        "Речь из видео: Арни, сделай разбор!\n"
         "Аудиодорожка не расшифрована.")
     repo=FakeMediaRepo([task(author=1003,kind="video_note")])
     extractor=SimpleNamespace(extract=lambda media,**kw:(content,"video"))

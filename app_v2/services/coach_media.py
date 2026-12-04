@@ -346,11 +346,15 @@ class MediaExtractor:
                 except MediaProcessingError:
                     # Visual-only result is explicitly labelled as incomplete.
                     speech=""
-            combined="Кадры видео (частичная выборка): "+scenes
+            # Keep genuine transcribed speech before visual descriptions.
+            # Besides surviving the source-text size bound, this lets the
+            # router distinguish audio from untrusted scene descriptions.
             if speech:
-                combined+="\nРечь из видео: "+speech
+                combined=("Речь из видео: "+speech+
+                          "\nКадры видео (частичная выборка): "+scenes)
             else:
-                combined+="\nАудиодорожка не расшифрована."
+                combined=("Кадры видео (частичная выборка): "+scenes+
+                          "\nАудиодорожка не расшифрована.")
             return self._combined(task,combined,origin="video"),"video"
         raise MediaProcessingError("unsupported_media")
 
@@ -394,14 +398,19 @@ class CoachMediaProcessor:
             if task.kind in {"voice","audio"}:
                 candidate=text.split("]\n",1)[-1]
             elif task.kind in {"video","video_note"}:
-                # The extractor labels sampled scenes separately from
-                # transcribed speech. Never infer intent from scene descriptions
-                # or activate a silent video with no usable voice track.
-                voice_marker="\nРечь из видео: "
-                spoken=(text.rsplit(voice_marker,1)[-1] if voice_marker in text
-                        else "")
-                candidate=(task.caption or "") + ("\n" if task.caption and spoken
-                                                  else "") + spoken
+                # A speech segment exists only if our extractor placed it
+                # immediately after the trusted media-intro boundary.
+                # Phrases in model-produced scene descriptions cannot
+                # masquerade as speech and trigger unsolicited responses.
+                caption=(task.caption or "").strip()
+                intro=("[Частичный анализ кадров и аудио видео; "
+                       "не полный просмотр.]\nРечь из видео: ")
+                expected=(caption+"\n\n" if caption else "")+intro
+                spoken=""
+                if text.startswith(expected):
+                    spoken=(text[len(expected):].split(
+                        "\nКадры видео (частичная выборка): ",1)[0]).strip()
+                candidate=caption + ("\n" if caption and spoken else "") + spoken
             else:
                 candidate=task.caption or ""
             current=SimpleNamespace(message={"text":candidate})
