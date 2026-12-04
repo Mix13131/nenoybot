@@ -530,3 +530,29 @@ def test_media_revoked_while_working_does_not_persist_transcript(natural_pilot):
     assert p.conn.execute(
         "SELECT count(*) FROM coach_jobs WHERE mode='auto_report'"
     ).fetchone()[0]==0
+
+
+def test_rich_report_uses_existing_queue_and_edit_invalidates_it(natural_pilot):
+    p = natural_pilot
+    original, accepted = p.intake(None, process=False, rich_message={'blocks': [
+        {'type': 'heading', 'text': 'Итоги дня'},
+        {'type': 'blockquote', 'blocks': [{'type': 'paragraph', 'text': 'FOREIGN_QUOTED_TEXT'}]},
+        {'type': 'paragraph', 'text': ['Мой ', {'type': 'bold', 'text': 'результат'}]},
+    ]})
+    assert accepted.archived and accepted.queued and accepted.route == 'auto_report'
+    assert p.conn.execute('SELECT current_text FROM coach_jobs').fetchall() == [
+        ('Итоги дня\nМой результат',),
+    ]
+    edited = p.update(None, rich_message={'blocks': [
+        {'type': 'paragraph', 'text': 'Мой исправленный результат'},
+    ]})
+    message = edited.pop('message')
+    message.update(message_id=original['message']['message_id'], date=original['message']['date'],
+                   edit_date=int((p.at + timedelta(seconds=30)).timestamp()))
+    edited['edited_message'] = message
+    result = ingest_coach_update(edited, conn=p.conn, config=p.config)
+    assert result.archived and not result.queued and result.route == 'edit'
+    assert p.conn.execute('SELECT status, current_text FROM coach_jobs').fetchall() == [
+        ('cancelled', None),
+    ]
+    assert not p.provider.calls
