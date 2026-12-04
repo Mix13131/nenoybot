@@ -150,9 +150,17 @@ TRACK_SCHEMA = RESPONSE_SCHEMA
 # One first-pass result: either a complete ordinary reply or validated
 # assessment data for the existing historical analysis. Never a third routing call.
 DIRECT_ROUTE_SCHEMA = _obj({
-    **RESPONSE_SCHEMA['properties'],
+    # The route already determines the action. Do not ask the model for two
+    # independent, potentially contradictory decisions.
+    **{key: value for key, value in RESPONSE_SCHEMA['properties'].items()
+       if key != 'action'},
     'route': {'type': 'string', 'enum': ['DIALOGUE', 'ANALYSIS']},
     'search_terms': ASSESSMENT_SCHEMA['properties']['search_terms'],
+})
+_DIRECT_ANALYSIS_SCHEMA = _obj({
+    **DIRECT_ROUTE_SCHEMA['properties'],
+    'route': {'type': 'string', 'enum': ['ANALYSIS']},
+    'messages': {**DIRECT_ROUTE_SCHEMA['properties']['messages'], 'maxItems': 0},
 })
 _DIRECT_ROUTE_FALLBACK = frozenset({
     'invalid_response_shape', 'invalid_response_value_type', 'invalid_dialogue_action',
@@ -161,6 +169,70 @@ _DIRECT_ROUTE_FALLBACK = frozenset({
     'fact_is_not_an_exact_source_quote', 'response_text_required',
 })
 _DIRECT_CONTEXT_BYTES = 8000
+
+# Only unequivocal, closed-form follow-ups receive a constrained first-pass
+# schema. All other language stays with the semantic router. The latest
+# delivered, authorized dialogue is intent context, never evidence of results.
+_ACCEPT_ANALYSIS = re.compile(
+    r'(?:да(?:\s*[,!.]\s*|\s+)(?:давай|сделай|разбери|сравни)|да|давай|сделай)[.! ]*')
+_RESUME_ANALYSIS = re.compile(
+    r'(?:(?:доброе утро|добрый день|добрый вечер|привет)[,!. ]+)?'
+    r'(?:давай(?:те)? )?(?:продолжим|продолжай|вернемся) '
+    r'(?:то,\s*на чем (?:мы )?(?:вчера )?остановились|'
+    r'к (?:этому|тому,?\s*что (?:мы )?обсуждали(?: вчера)?|'
+    r'вчерашнему (?:разбору|анализу)))[.! ]*')
+_DEFER_ANALYSIS = re.compile(
+    r'(?:давай(?:те)? )?(?:вернемся к (?:этому|тому)|'
+    r'продолжим(?: (?:это|обсуждение|разбор))?) (?:завтра|позже)[.! ]*')
+_ANALYSIS_OFFER = re.compile(
+    r'^(?:(?:можем|давай|предлагаю|хочешь) )?'
+    r'(?:сравнить|сопоставить|разобрать|проанализировать|провести (?:разбор|анализ))\b')
+_ANALYSIS_SUBJECT = re.compile(
+    r'\b(?:отчет\w*|истори\w*|эпизод\w*|событи\w*|'
+    r'за (?:недел\w*|месяц\w*|период\w*))\b')
+_ANALYSIS_CONFIRMATION = re.compile(
+    r'\b(?:сравн\w*|сопостав\w*|разбор\w*|анализ\w*)\b')
+_NEGATED_OFFER = re.compile(r'\b(?:не|нельзя|отмен\w*)\b')
+_AMBIGUOUS_OFFER = re.compile(
+    r'\b(?:или|если|формат\w*|шаблон\w*|заголов\w*|структур\w*)\b')
+_FUTURE_OFFER = re.compile(r'\b(?:завтра|позже|потом|на следующей неделе)\b')
+
+
+def _intent_text(text: str) -> str:
+    return ' '.join(text.casefold().replace('ё', 'е').split())
+
+
+def _is_analysis_offer(text: str) -> bool:
+    return bool(_ANALYSIS_OFFER.search(text) and _ANALYSIS_SUBJECT.search(text)
+                and not _NEGATED_OFFER.search(text)
+                and not _AMBIGUOUS_OFFER.search(text))
+
+
+def _explicit_analytical_followup(text: str, turns: list[dict]) -> bool:
+    if not turns or turns[-1]['role'] != 'assistant':
+        return False
+    current, last = _intent_text(text), _intent_text(turns[-1]['text'])
+    if (_ACCEPT_ANALYSIS.fullmatch(current) and last.endswith('?')
+            and _is_analysis_offer(last) and not _FUTURE_OFFER.search(last)):
+        return True
+    if not _RESUME_ANALYSIS.fullmatch(current) or len(turns) < 3:
+        return False
+    offer, defer, confirmation = turns[-3:]
+    return bool([offer['role'], defer['role'], confirmation['role']]
+                == ['assistant', 'user', 'assistant']
+                and _is_analysis_offer(_intent_text(offer['text']))
+                and _DEFER_ANALYSIS.fullmatch(_intent_text(defer['text']))
+                and re.search(r'\b(?:продолжим|вернемся)\b', last)
+                and _ANALYSIS_CONFIRMATION.search(last)
+                and _ANALYSIS_SUBJECT.search(last)
+                and not _NEGATED_OFFER.search(last))
+
+
+def _direct_dialogue_response(data: dict) -> dict:
+    # Only the controller, not the routing model, decides publication action.
+    return {key: 'RESPOND' if key == 'action' else data[key]
+            for key in RESPONSE_SCHEMA['properties']}
+
 # Explicitly requested historical/report analysis keeps the established path.
 _EXPLICIT_ANALYSIS = re.compile(
     r'\b(?:оцени|разбери|проанализируй|анализируй|сделай\s+разбор|подведи\s+итоги)\b'
@@ -509,14 +581,17 @@ class CoachEngine:
             raise _Rejected('permission_or_source_changed')
         try:
             if phase == 'direct_route':
-                self._validate_direct_route(result.parsed, evidence)
+                self._validate_direct_route(
+                    result.parsed, evidence,
+                    allowed_routes=schema['properties']['route']['enum'])
             else:
                 self._validate(result.parsed, evidence, extraction=phase in {'assessment', 'index', 'assessment_review'})
         except (TypeError, KeyError, AttributeError) as exc:
             raise _Rejected('invalid_response_value_type') from exc
         return result.parsed
 
-    def _validate_direct_route(self, data: object, evidence: list[_Evidence]) -> None:
+    def _validate_direct_route(self, data: object, evidence: list[_Evidence],
+                               *, allowed_routes: list[str]) -> None:
         # A safety refusal never becomes a reason to run another route.
         if isinstance(data, dict) and isinstance(data.get('risk_flags'), list) and data['risk_flags']:
             raise _Rejected('model_flagged_sensitive_content')
@@ -524,17 +599,18 @@ class CoachEngine:
             raise _Rejected('invalid_response_shape')
         if len(json.dumps(data, ensure_ascii=False).encode('utf-8')) > self.max_response_bytes:
             raise _Rejected('response_byte_budget_exceeded')
+        if data['route'] not in allowed_routes:
+            raise _Rejected('invalid_dialogue_action')
         if data['route'] == 'DIALOGUE':
             # Ordinary dialogue cannot create derived behavioural facts, patterns
             # or experiments. Requests that need them belong to ANALYSIS.
-            if (data['action'] != 'RESPOND' or data['facts'] != [] or data['hypotheses'] != []
+            if (data['facts'] != [] or data['hypotheses'] != []
                     or data['experiments'] != [] or data['search_terms'] != [] or data['gaps'] != []
                     or data['first_time_claim'] is not False or data['recurring_claim'] is not False):
                 raise _Rejected('invalid_dialogue_action')
-            result = {key: data[key] for key in RESPONSE_SCHEMA['properties']}
-            self._validate(result, evidence, extraction=False)
+            self._validate(_direct_dialogue_response(data), evidence, extraction=False)
         elif data['route'] == 'ANALYSIS':
-            if (data['action'] != 'SILENCE' or data['messages'] != []
+            if (data['messages'] != []
                     or data['experiments'] != [] or data['gaps'] != []):
                 raise _Rejected('invalid_dialogue_action')
             result = {key: data[key] for key in ASSESSMENT_SCHEMA['properties']}
@@ -580,18 +656,24 @@ class CoachEngine:
                 [item for item in evidence if item.source_id in dependencies])
 
     def _route_direct(self, request: CoachRequest, version: int, evidence: list[_Evidence],
-                      conversation: list[dict], provenance: list[_Evidence]) -> tuple[dict, list[_Evidence], list[dict], dict]:
+                      conversation: list[dict], provenance: list[_Evidence],
+                      *, context_intact: bool) -> tuple[dict, list[_Evidence], list[dict], dict]:
         compact, turns, dependencies = self._compact_direct_context(request, evidence, conversation)
         provenance[:] = self._union_evidence(provenance, dependencies)
         coverage = CoachSourceSelection().disclosure()
         coverage['selection_strategy'] = 'recent_authorized_dialogue'
         coverage['recent_context_limited'] = len(turns) < len(conversation)
+        # Do not constrain from a compacted sequence that may have omitted
+        # intervening turns. Source permissions/proofs are rechecked in _call.
+        constrained = (context_intact and len(turns) == len(conversation)
+                       and _explicit_analytical_followup(request.current_text, turns))
+        schema = _DIRECT_ANALYSIS_SCHEMA if constrained else DIRECT_ROUTE_SCHEMA
         result = self._call(request, version, compact, phase='direct_route',
-                            prompt='coach_direct_route.md', schema=DIRECT_ROUTE_SCHEMA,
+                            prompt='coach_direct_route.md', schema=schema,
                             coverage=coverage, provenance=provenance, conversation=turns)
         print(json.dumps({'event': 'coach_execution_route', 'mode': 'direct',
                           'route': result['route'], 'sources': len(compact),
-                          'turns': len(turns)}), flush=True)
+                          'turns': len(turns), 'analysis_constrained': constrained}), flush=True)
         return result, compact, turns, coverage
 
     @staticmethod
@@ -782,10 +864,14 @@ class CoachEngine:
                                            for p in card['source_proofs']]})
         return result
 
-    def _conversation_context(self, request: CoachRequest, evidence: list[_Evidence]) -> list[dict]:
-        """Previous delivered replies explain follow-ups but are not user facts."""
+    def _conversation_context(self, request: CoachRequest, evidence: list[_Evidence]) -> tuple[list[dict], bool]:
+        """Return authorized turns and whether all returned records survived filtering.
+
+        This does not claim complete Telegram history. A missing/revoked
+        intervening turn must not make an older offer a deterministic match.
+        """
         if not self.conversation_max_bytes:
-            return []
+            return [], False
         records = self.state.conversation_context(request.author_user_id,
             max_bytes=self.conversation_max_bytes, before=request.now + timedelta(seconds=1))
         known = {e.source_id for e in evidence}
@@ -851,7 +937,7 @@ class CoachEngine:
                     known.add(addition.source_id)
             used += size
             result.append(item)
-        return list(reversed(result))
+        return list(reversed(result)), len(result) == len(records)
 
     @staticmethod
     def _telegram_parts(text: str) -> list[str]:
@@ -960,10 +1046,11 @@ class CoachEngine:
         coverage = selection.disclosure()
         memory: list[dict] = []
         conversation: list[dict] = []
+        context_intact = False
         provenance: list[_Evidence] = []
         try:
             if permissions.historical_inference and permissions.retain_source:
-                conversation = self._conversation_context(request, evidence)
+                conversation, context_intact = self._conversation_context(request, evidence)
             # Public link/product searches must not be misclassified as a
             # personal psychological assessment. Handle before assessment.
             if (request.mode == 'direct' and _WEB_SIGNAL.search(request.current_text)
@@ -997,7 +1084,8 @@ class CoachEngine:
                         and not _EXPLICIT_ANALYSIS.search(request.current_text)):
                     try:
                         routed, compact, turns, route_coverage = self._route_direct(
-                            request, permissions.version, evidence, conversation, provenance)
+                            request, permissions.version, evidence, conversation, provenance,
+                            context_intact=context_intact)
                     except _Rejected as exc:
                         if str(exc) not in _DIRECT_ROUTE_FALLBACK:
                             raise
@@ -1009,7 +1097,7 @@ class CoachEngine:
                         if routed['route'] == 'DIALOGUE':
                             if not self._check(request, permissions.version, provenance):
                                 raise _Rejected('permission_or_source_changed')
-                            generated = {key: routed[key] for key in RESPONSE_SCHEMA['properties']}
+                            generated = _direct_dialogue_response(routed)
                             messages, _ = self._render(generated, compact, route_coverage, track=False)
                             return CoachDecision('RESPOND', '\n\n'.join(messages),
                                 self._dependencies(provenance), request.source_checksum, permissions.version,

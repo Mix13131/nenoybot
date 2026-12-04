@@ -19,6 +19,7 @@ def routed(payload, route='DIALOGUE', **changes):
         result = assessment(payload, facts=False, messages=[
             {'text': 'Да, сохраним этот формат.', 'source_refs': []}])
         result['search_terms'] = []
+    result.pop('action')  # routing output no longer has a model-controlled action
     return {**result, 'route': route, **changes}
 
 
