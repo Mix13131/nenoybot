@@ -20,6 +20,14 @@ _MAX_TEXT = 4000
 _MAX_LIFETIME = timedelta(hours=24)
 
 
+VIDEO_AUDIO_OUTCOMES = frozenset({
+    "video_audio_not_extracted", "video_speech_empty",
+    "transcription_provider_unavailable", "transcription_budget_unavailable",
+    "transcription_usage_outside_bound", "audio_duration_unsupported",
+    "unsupported_audio", "media_too_large", "video_transcription_failed",
+})
+
+
 @dataclass(frozen=True)
 class MediaTask:
     source_id: str
@@ -184,7 +192,8 @@ class CoachMediaRepository:
         ).fetchone()
         return row is not None
 
-    def finish(self, task: MediaTask, *, text: str, origin: str, mode: str | None = None) -> bool:
+    def finish(self, task: MediaTask, *, text: str, origin: str, mode: str | None = None,
+               audio_outcome: str | None = None) -> bool:
         """Save derived text and optionally enqueue a standard source-checked coach job."""
         if origin not in {"speech","vision","document","video","text"}:
             raise ValueError("unknown media extraction origin")
@@ -192,6 +201,8 @@ class CoachMediaRepository:
             raise ValueError("bounded nonempty media text required")
         if mode not in {None,"direct","auto_report"}:
             raise ValueError("invalid media coaching mode")
+        if audio_outcome is not None and (origin != "video" or audio_outcome not in VIDEO_AUDIO_OUTCOMES):
+            raise ValueError("invalid video audio outcome")
         from app_v2.repositories.coach_repo import CoachRepository
         repo = CoachRepository(self.conn, chat_id=task.chat_id,
             message_thread_id=task.message_thread_id, bot_user_id=self._bot_id(),
@@ -203,10 +214,10 @@ class CoachMediaRepository:
             self.conn.execute(
                 """UPDATE coach_media_jobs SET extracted_text=%s,extraction_origin=%s,
                       status='completed',file_id=NULL,media_details='{}'::jsonb,
-                      caption=NULL,lease_token=NULL,lease_until=NULL,reason='extracted',
+                      caption=NULL,lease_token=NULL,lease_until=NULL,reason=%s,
                       finished_at=CURRENT_TIMESTAMP
                    WHERE source_id=%s AND lease_token=%s AND status='processing'""",
-                (text,origin,task.source_id,task.lease_token),
+                (text,origin,audio_outcome or "extracted",task.source_id,task.lease_token),
             )
             if mode is not None:
                 repo.enqueue_derived_job(task, text, mode=mode)

@@ -8,10 +8,12 @@ objects never become a coach job. All accepted work commits before Telegram ACK.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Any
 
 from app_v2.adapters.telegram_archive import archive_message_from_update
+from app_v2.adapters.telegram_content import project_coach_content
 from app_v2.adapters.telegram_webhook import normalize_update
 from app_v2.coach_config import CoachConfig
 from app_v2.repositories.coach_repo import CoachRepository
@@ -148,7 +150,8 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         applied = registry.apply_membership(membership)
         return CoachIngestResult("membership_updated" if applied else "duplicate")
     try:
-        normalized = normalize_update(update, bot_username=config.bot_username,
+        content = project_coach_content(update)
+        normalized = normalize_update(content.update, bot_username=config.bot_username,
                                       bot_user_id=str(config.bot_user_id) if config.bot_user_id else None)
         message = archive_message_from_update(normalized, allow_group_messages=joined_groups) if normalized is not None else None
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -174,6 +177,8 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
             return CoachIngestResult("disabled")
         if not repo.claim_ingest(message.telegram_update_id):
             return CoachIngestResult("duplicate")
+        if content.tags:
+            print(json.dumps({"event": "coach_content_normalized", "tags": content.tags}), flush=True)
         scope_enabled = repo.scope_enabled()
         if config.enabled and scope_enabled:
             # The configured group's policy is the default. This is an explicit
@@ -188,7 +193,8 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         # same transaction removes the command together with the user's archive.
         captured = archive.capture(normalized) if config.enabled else None
         archived = captured is not None and captured.status in {"archived", "duplicate"}
-        if not message.is_edited and not message.contains_external_content:
+        if (not message.is_edited and not message.contains_external_content
+                and not content.rich and not content.tags):
             control = CoachControls(repo, archive_policy=config.archive_policy,
                                     bot_username=config.bot_username, aliases=config.aliases).handle(
                                         normalized, addressed=is_coach_addressed(normalized, config))

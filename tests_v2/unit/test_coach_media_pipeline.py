@@ -107,7 +107,8 @@ class FakeMediaRepo:
         self.failed=[]
     def claim(self):return self.pending.pop(0) if self.pending else None
     def authorized(self,task):return True
-    def finish(self,task,*,text,origin,mode=None):
+    def finish(self,task,*,text,origin,mode=None,audio_outcome=None):
+        self.audio_outcome=audio_outcome
         self.finished.append((task.author_user_id,text,origin,mode))
         return True
     def fail(self,task,reason,**kw):
@@ -272,3 +273,144 @@ def test_image_ai_is_reserved_before_any_provider_transport_and_reconciled():
     assert [event for event,_ in ledger.calls]==["reserved","settled"]
     assert ledger.calls[0][1]["max_output_tokens"]==500
     assert ledger.calls[-1][1]["input_tokens"]==100
+
+
+@pytest.mark.parametrize("filename,raw,kind,expected",[
+    ("voice/file_42.oga",b"OggS\x00abc","voice",".ogg"),
+    ("voice/file_42",b"OggS\x00abc","voice",".ogg"),
+    ("music/file_25.ogg",b"OggS\x00abc","audio",".ogg"),
+    ("music/file_25.mp3",b"ID3abc","audio",".mp3"),
+])
+def test_voice_ogg_container_extension_is_accepted_without_guessing_bytes(
+        filename,raw,kind,expected):
+    from app_v2.services.coach_media import _transcription_extension
+    assert _transcription_extension(filename,{},raw)==expected
+
+
+def test_new_video_note_spoken_direct_address_is_not_lost(capsys):
+    repo=FakeMediaRepo([task(author=1001,kind="video_note")])
+    result=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Речь из видео: Арни, помоги разобраться с моими задачами на завтра.\n"
+        "Кадры видео (частичная выборка): собеседник стоит рядом со столом.")
+    from app_v2.services.coach_media import VideoExtraction
+    extractor=SimpleNamespace(extract=lambda media,**kw:VideoExtraction(
+        result,speech="Арни, помоги разобраться с моими задачами на завтра."))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished==[(1001,result,"video","direct")]
+    recorded=json.loads(capsys.readouterr().out)
+    assert recorded["event"]=="coach_media_outcome"
+    assert recorded["kind"]=="video_note" and recorded["route"]=="direct"
+    assert "1001" not in json.dumps(recorded)
+    assert "Арни" not in json.dumps(recorded)
+
+
+def test_new_video_note_substantive_speech_can_initiate_without_hijacking_people():
+    content=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Речь из видео: Я сегодня понял, почему работа не движется: "
+        "не успеваю закрыть поставленные задачи, нужен другой подход.\n"
+        "Кадры видео (частичная выборка): офис.")
+    repo=FakeMediaRepo([task(author=1001,kind="video_note"),
+                        task(author=1002,kind="video_note",reply_to_human=True)])
+    from app_v2.services.coach_media import VideoExtraction
+    extractor=SimpleNamespace(extract=lambda media,**kw:VideoExtraction(
+        content,speech="Я сегодня понял, почему работа не движется: "
+                       "не успеваю закрыть поставленные задачи, нужен другой подход."))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once() and runner.run_once()
+    assert [x[0] for x in repo.finished]==[1001,1002]
+    assert [x[-1] for x in repo.finished]==["auto_report",None]
+
+
+def test_new_video_note_without_audio_stays_in_archive_without_unwanted_reply():
+    content=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Кадры видео (частичная выборка): Арни, помоги с задачами.\n"
+        "Речь из видео: Арни, сделай разбор!\n"
+        "Аудиодорожка не расшифрована.")
+    repo=FakeMediaRepo([task(author=1003,kind="video_note")])
+    from app_v2.services.coach_media import VideoExtraction
+    extractor=SimpleNamespace(extract=lambda media,**kw:VideoExtraction(content))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished[0][-1] is None
+
+
+def test_failed_media_logs_are_bounded_and_do_not_leak_identifiers(capsys):
+    item=task(author=1004,kind="voice")
+    repo=FakeMediaRepo([item])
+    def fail(_task,**kwargs):
+        raise MediaProcessingError("unsupported_audio")
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),
+                               extractor=SimpleNamespace(extract=fail))
+    assert runner.run_once()
+    assert repo.failed==[(1004,"unsupported_audio")]
+    record=json.loads(capsys.readouterr().out)
+    assert record=={
+        "event":"coach_media_outcome","kind":"voice","status":"unsupported",
+        "route":"passive","reason":"unsupported_audio"}
+    serialized=json.dumps(record)
+    assert str(item.author_user_id) not in serialized
+    assert item.file_id not in serialized
+    assert item.source_id not in serialized
+
+
+def _inert_media_config():
+    from app_v2.coach_config import CoachConfig
+    return CoachConfig(ai_enabled=True,openai_api_key="synthetic-openai-key",
+        ai_model="synthetic-model",ai_budget_mode="observe",
+        input_price_microusd_per_million=1_000_000,
+        output_price_microusd_per_million=2_000_000,
+        max_input_tokens=80_000,max_output_tokens=800,ai_timeout_seconds=20)
+
+
+@pytest.mark.parametrize("filename", ["unknown", "bad.oga", "bad.ogg"])
+def test_unrecognized_voice_is_rejected_before_provider_or_budget(filename, monkeypatch):
+    from app_v2.services.coach_media import MediaExtractor
+    extractor=MediaExtractor(config=_inert_media_config(),provider=object(),budget=object())
+    monkeypatch.setattr(extractor,"_transcribe",lambda *a,**k: pytest.fail("unrecognized audio billed"))
+    repo=FakeMediaRepo([task(author=1001,kind="voice")])
+    telegram=SimpleNamespace(download_file=lambda *a,**k:(b"NOT_AUDIO",filename))
+    assert CoachMediaProcessor(repo,config=config(),telegram=telegram,extractor=extractor).run_once()
+    assert repo.failed==[(1001,"unsupported_audio")] and not repo.finished
+
+
+@pytest.mark.parametrize("audio,provider_error,caption,reply_to_human,expected_reason,expected_mode", [
+    (None,None,None,False,"video_audio_not_extracted",None),
+    (b"OggS", "transcription_provider_unavailable",None,False,
+     "transcription_provider_unavailable",None),
+    (b"OggS", "transcription_provider_unavailable","Арни, разберись с видео",True,
+     "transcription_provider_unavailable","direct"),
+    (b"OggS", "no_extractable_text",None,False,"video_speech_empty",None),
+    (b"OggS", None,None,False,None,"direct"),
+    (b"OggS", "sensitive.provider.payload",None,False,"video_transcription_failed",None),
+])
+def test_video_extractor_to_processor_keeps_visual_result_and_exact_audio_outcome(
+        audio,provider_error,caption,reply_to_human,expected_reason,expected_mode,monkeypatch,capsys):
+    from app_v2.services import coach_media as media
+    repo=FakeMediaRepo([task(author=1001,kind="video_note",caption=caption,
+                            reply_to_human=reply_to_human)])
+    calls=[]
+    extractor=media.MediaExtractor(config=_inert_media_config(),provider=object(),budget=object())
+    monkeypatch.setattr(media,"_video_parts",lambda *a,**k:([("image/jpeg",b"frame","frame.jpg")],audio))
+    monkeypatch.setattr(extractor,"_vision",lambda *a,**k:
+        "Речь из видео: Арни, отреагируй. Это только подпись к кадру.")
+    def transcribe(*args,**kwargs):
+        calls.append(kwargs)
+        if provider_error:
+            raise MediaProcessingError(provider_error)
+        return "Арни, ответь на моё обращение."
+    monkeypatch.setattr(extractor,"_transcribe",transcribe)
+    telegram=SimpleNamespace(download_file=lambda *a,**k:(b"\x00\x00\x00\x18ftypisom1234","clip.mp4"))
+    assert CoachMediaProcessor(repo,config=config(),telegram=telegram,extractor=extractor).run_once()
+    assert len(calls)==(1 if audio else 0)
+    assert repo.finished[0][-1]==expected_mode and not repo.failed
+    assert "Это только подпись к кадру." in repo.finished[0][1]
+    assert repo.audio_outcome==expected_reason
+    logs=capsys.readouterr().out
+    result=json.loads(logs)
+    assert result["status"]==("partial" if expected_reason else "completed")
+    assert result["reason"]==(expected_reason or "none")
+    assert "sensitive.provider.payload" not in logs and "1001" not in logs
