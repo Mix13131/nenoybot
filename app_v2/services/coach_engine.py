@@ -15,6 +15,8 @@ import re
 from typing import Any, Callable
 
 from app_v2.domain.coach import CoachJob, CoachPermissions, SourceProof
+from app_v2.domain.coach_reports import CrossTopicReportPolicy, report_intent
+from app_v2.repositories.coach_report_repo import CoachReportRepository
 from app_v2.repositories.source_archive_repo import ArchiveSource
 from app_v2.services.coach_ai import (
     CoachAIError, CoachAIConfigurationError, CoachBudgetConfigurationError,
@@ -288,7 +290,8 @@ def _text(value: object, limit: int) -> str:
 class CoachEngine:
     def __init__(self, *, archive, state, ai, selector=None,
                  max_response_bytes: int = 65536, conversation_max_bytes: int = 12000,
-                 display_name: str | None = None, direct_router_enabled: bool = False) -> None:
+                 display_name: str | None = None, direct_router_enabled: bool = False,
+                 report_policy: CrossTopicReportPolicy | None = None, report_sources=None) -> None:
         if (type(max_response_bytes) is not int or not 4096 <= max_response_bytes <= 1048576
                 or type(conversation_max_bytes) is not int or not 0 <= conversation_max_bytes <= 65536):
             raise ValueError('Explicit bounded input/output byte budgets are required')
@@ -297,6 +300,11 @@ class CoachEngine:
         if type(direct_router_enabled) is not bool:
             raise ValueError("Explicit direct router switch required")
         self.direct_router_enabled = direct_router_enabled
+        if report_policy is not None and not isinstance(report_policy, CrossTopicReportPolicy):
+            raise ValueError("An explicit report policy is required")
+        self.report_policy = report_policy
+        self.report_sources = (report_sources if report_sources is not None else
+                               CoachReportRepository(archive.conn, report_policy) if report_policy else None)
         self.selector = selector or CoachSourceSelector(archive)
         self.max_response_bytes, self.conversation_max_bytes = max_response_bytes, conversation_max_bytes
 
@@ -322,11 +330,114 @@ class CoachEngine:
                      author_user_id=request.author_user_id, actor_user_id=request.author_user_id)
         own_current = [e.source for e in evidence if e.source and e.source_id == request.source_id]
         history = [e.source for e in evidence if e.source and e.source_id != request.source_id]
+        local = [s for s in history if s.message_thread_id == request.message_thread_id]
+        foreign = [s for s in history if s.message_thread_id != request.message_thread_id]
         if own_current and not self.archive.reauthorize(own_current, **scope, purpose='owner_export'):
             return False
-        if history and not self.archive.reauthorize(history, **scope, purpose='historical_inference'):
+        if local and not self.archive.reauthorize(local, **scope, purpose='historical_inference'):
             return False
+        if foreign:
+            policy = self.report_policy
+            period = self._report_period(request)
+            if (not period or not request.source_id or not permissions.retain_source
+                    or not permissions.historical_inference
+                    or any((s.chat_id, s.message_thread_id, s.author_user_id) !=
+                           (request.chat_id, policy.source_topic_id, request.author_user_id)
+                           for s in foreign)):
+                return False
+            proofs = tuple(SourceProof(s.source_id, s.checksum, s.access_version) for s in foreign)
+            if not self.report_sources.valid(request.author_user_id, proofs,
+                    window=policy.window(period, self._report_request_at(request))):
+                return False
         return True
+
+    def _report_period(self, request: CoachRequest) -> str | None:
+        policy = self.report_policy
+        if (self.direct_router_enabled and policy is not None and request.mode == 'direct'
+                and policy.applies_to(request.chat_id, request.message_thread_id)):
+            return report_intent(request.current_text)
+        return None
+
+    @staticmethod
+    def _report_request_at(request: CoachRequest) -> datetime:
+        return min(request.now, request.originating_job.occurred_at) if request.originating_job else request.now
+
+    def _cross_topic_report(self, request: CoachRequest, permissions: CoachPermissions,
+                            evidence: list[_Evidence], period: str) -> CoachDecision:
+        # This explicit route does not consume any other conversation, cards
+        # or assistant memory and never persists derived facts or experiments.
+        policy = self.report_policy
+        def unavailable() -> CoachDecision:
+            if not self._check(request, permissions.version, evidence):
+                raise _Rejected('permission_or_source_changed')
+            text = ('В доступных мне текстовых сообщениях темы отчётов нет достаточного материала '
+                    'для разбора за запрошенный период. Можешь прислать нужный отчёт сюда.')
+            return CoachDecision('RESPOND', text, self._dependencies(evidence),
+                request.source_checksum, permissions.version, 'no_authorized_evidence',
+                messages=(text,))
+        if (not request.source_id or not permissions.retain_source or not permissions.historical_inference):
+            return unavailable()
+        window = policy.window(period, self._report_request_at(request))
+        selection = self.report_sources.select(request.author_user_id, window)
+        known = {e.source_id for e in evidence}
+        for source in selection.sources:
+            if (len(evidence) > window.limit or source.source_id in known
+                    or (source.chat_id, source.message_thread_id, source.author_user_id) !=
+                        (request.chat_id, policy.source_topic_id, request.author_user_id)
+                    or not policy.is_source_id(source.source_id) or not source.available_text
+                    or source.contains_external_content or source.content_kind != 'text'
+                    or source.body_coverage != 'full' or source.source_origin != 'telegram_update'
+                    or not window.since <= source.occurred_at < window.until
+                    or _SENSITIVE.search(source.available_text)):
+                continue
+            evidence.append(_Evidence(source.source_id, source.checksum, source.available_text[:4000], source))
+            known.add(source.source_id)
+        if len(evidence) == 1:
+            return unavailable()
+        coverage = dict(selection_strategy='cross_topic_report_texts', since=window.since.isoformat(),
+                        until=window.until.isoformat(), period=period, group_timezone=policy.timezone_name,
+                        report_source_topic_id=policy.source_topic_id,
+                        eligible_text_sources_in_window=selection.eligible_count,
+                        selected_sources=len(evidence)-1,
+                        omitted_eligible_sources=max(0,selection.eligible_count-len(evidence)+1),
+                        complete_telegram_history=False, unknown_delivery_gaps=True,
+                        media_bytes_analyzed=False,
+                        text_excerpt_limited=any(e.source and len(e.source.available_text)>len(e.text)
+                                                 for e in evidence[1:]))
+        provenance = []
+        generated = self._call(request, permissions.version, evidence, phase='generation',
+            prompt='coach_cross_topic_reports.md', schema=RESPONSE_SCHEMA,
+            coverage=coverage, provenance=provenance)
+        if not self._check(request, permissions.version, provenance):
+            raise _Rejected('permission_or_source_changed')
+        report_ids = {e.source_id for e in evidence if e.source and e.source.message_thread_id == policy.source_topic_id}
+        if not report_ids:
+            raise _Rejected('source_refs_required')
+        if generated['action'] != 'RESPOND':
+            raise _Rejected('generated_silence')
+        if generated['experiments'] or generated['first_time_claim'] or generated['recurring_claim']:
+            raise _Rejected('invalid_dialogue_action')
+        facts = generated['facts']
+        if not facts:
+            # Never display a model's ungrounded report analysis. The neutral
+            # notice is independent of the source contents and safe to show.
+            text = ('Не удалось выделить в доступной выборке достаточно конкретных фактов '
+                    'для разбора отчёта. Можешь уточнить, какое сообщение нужно разобрать.')
+            return CoachDecision('RESPOND', text, self._dependencies(provenance),
+                request.source_checksum, permissions.version, 'cross_topic_report', messages=(text,))
+        if any(f['source_id'] not in report_ids for f in facts):
+            raise _Rejected('unprovided_source_ref')
+        groups = [m['source_refs'] for m in generated['messages']] + [h['source_refs'] for h in generated['hypotheses']]
+        if any(not refs or any(ref['source_id'] not in report_ids for ref in refs) for refs in groups):
+            raise _Rejected('source_refs_required')
+        cited = {ref['source_id'] for m in generated['messages'] for ref in m['source_refs']}
+        if any(f['source_id'] not in cited for f in facts):
+            raise _Rejected('source_refs_required')
+        messages, _ = self._render(generated, evidence, coverage, track=False)
+        return CoachDecision('RESPOND', '\n\n'.join(messages), self._dependencies(provenance),
+            request.source_checksum, permissions.version, 'cross_topic_report',
+            structured={'coverage': coverage, 'result': generated, 'execution_route': 'cross_topic_report'},
+            messages=messages)
 
     def _web_research(self, request: CoachRequest, version: int,
                       evidence: list[_Evidence], conversation: list[dict]) -> CoachDecision:
@@ -430,6 +541,8 @@ class CoachEngine:
             return
         since, until = datetime.fromisoformat(coverage['since']), datetime.fromisoformat(coverage['until'])
         durable = [e.source for e in evidence if e.source is not None]
+        if coverage.get('selection_strategy') == 'cross_topic_report_texts':
+            durable = [s for s in durable if s.message_thread_id == coverage['report_source_topic_id']]
         selected = sum(since <= source.occurred_at < until for source in durable)
         coverage.update(selected_sources=selected, provided_source_count=len(durable),
                         supporting_sources_outside_window=len(durable)-selected,
@@ -1049,6 +1162,9 @@ class CoachEngine:
         context_intact = False
         provenance: list[_Evidence] = []
         try:
+            period = self._report_period(request)
+            if period:
+                return self._cross_topic_report(request, permissions, evidence, period)
             if permissions.historical_inference and permissions.retain_source:
                 conversation, context_intact = self._conversation_context(request, evidence)
             # Public link/product searches must not be misclassified as a

@@ -126,7 +126,8 @@ class CoachWorker:
         try:
             decision = self.engine.process(request)
             if decision.messages and decision.action != "SILENCE":
-                kind = "notice" if decision.reason == "no_authorized_evidence" else "reply"
+                kind = ("notice" if decision.reason == "no_authorized_evidence" else
+                        "report_reply" if decision.reason == "cross_topic_report" else "reply")
                 self.repo.enqueue_outputs(job, decision.messages, source_proofs=decision.dependencies,
                                           kind=kind, experiment_links=decision.experiment_links)
             elif (decision.reason in _AI_UNAVAILABLE_REASONS and
@@ -154,9 +155,11 @@ def build_worker(conn, config: CoachConfig, topic: int, *, chat_id: int | None =
     chat = config.chat_id if chat_id is None else chat_id
     if not config.permits_scope(chat, topic):
         raise ValueError("The coach worker scope is not permitted by configuration")
+    report_policy = config.cross_topic_reports_for(chat, topic)
     repo = CoachRepository(conn, chat_id=chat, message_thread_id=topic,
                            bot_user_id=config.bot_user_id, transient_ttl_seconds=config.transient_ttl_seconds,
-                           allow_group_messages=config.group_mode == "joined_groups")
+                           allow_group_messages=config.group_mode == "joined_groups",
+                           report_policy=report_policy)
     repo.assert_identity()
     ai = None
     if config.ai_enabled:
@@ -164,7 +167,8 @@ def build_worker(conn, config: CoachConfig, topic: int, *, chat_id: int | None =
         ai = CoachAI(budget, provider or OpenAIResponsesProvider(config.openai_api_key), config.ai_config())
     engine = CoachEngine(archive=SourceArchiveRepository(
                              conn, allow_group_messages=config.group_mode == "joined_groups"), state=repo, ai=ai,
-                         display_name=config.display_name, direct_router_enabled=config.direct_router_for(chat, topic))
+                         display_name=config.display_name, direct_router_enabled=config.direct_router_for(chat, topic),
+                         report_policy=report_policy)
     dialogue = CoachDialogueRepository(conn, chat_id=chat, message_thread_id=topic,
                                        bot_user_id=config.bot_user_id,
                                        transient_ttl_seconds=config.transient_ttl_seconds)
