@@ -272,3 +272,79 @@ def test_image_ai_is_reserved_before_any_provider_transport_and_reconciled():
     assert [event for event,_ in ledger.calls]==["reserved","settled"]
     assert ledger.calls[0][1]["max_output_tokens"]==500
     assert ledger.calls[-1][1]["input_tokens"]==100
+
+
+@pytest.mark.parametrize("filename,raw,kind,expected",[
+    ("voice/file_42.oga",b"OggS\x00abc","voice",".ogg"),
+    ("voice/file_42",b"OggS\x00abc","voice",".ogg"),
+    ("music/file_25.ogg",b"OggS\x00abc","audio",".ogg"),
+    ("music/file_25.mp3",b"ID3abc","audio",".mp3"),
+    ("voice/incorrect.oga",b"NOT_AN_OGG","voice",".oga"),
+])
+def test_voice_ogg_container_extension_is_accepted_without_guessing_bytes(
+        filename,raw,kind,expected):
+    from app_v2.services.coach_media import _transcription_extension
+    assert _transcription_extension(filename,{},raw,kind)==expected
+
+
+def test_new_video_note_spoken_direct_address_is_not_lost(capsys):
+    repo=FakeMediaRepo([task(author=1001,kind="video_note")])
+    result=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Кадры видео (частичная выборка): собеседник стоит рядом со столом.\n"
+        "Речь из видео: Арни, помоги разобраться с моими задачами на завтра.")
+    extractor=SimpleNamespace(extract=lambda media,**kw:(result,"video"))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished==[(1001,result,"video","direct")]
+    recorded=json.loads(capsys.readouterr().out)
+    assert recorded["event"]=="coach_media_outcome"
+    assert recorded["kind"]=="video_note" and recorded["route"]=="direct"
+    assert "1001" not in json.dumps(recorded)
+    assert "Арни" not in json.dumps(recorded)
+
+
+def test_new_video_note_substantive_speech_can_initiate_without_hijacking_people():
+    content=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Кадры видео (частичная выборка): офис.\n"
+        "Речь из видео: Я сегодня понял, почему работа не движется: "
+        "не успеваю закрыть поставленные задачи, нужен другой подход.")
+    repo=FakeMediaRepo([task(author=1001,kind="video_note"),
+                        task(author=1002,kind="video_note",reply_to_human=True)])
+    extractor=SimpleNamespace(extract=lambda media,**kw:(content,"video"))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once() and runner.run_once()
+    assert [x[0] for x in repo.finished]==[1001,1002]
+    assert [x[-1] for x in repo.finished]==["auto_report",None]
+
+
+def test_new_video_note_without_audio_stays_in_archive_without_unwanted_reply():
+    content=(
+        "[Частичный анализ кадров и аудио видео; не полный просмотр.]\n"
+        "Кадры видео (частичная выборка): Арни, помоги с задачами.\n"
+        "Аудиодорожка не расшифрована.")
+    repo=FakeMediaRepo([task(author=1003,kind="video_note")])
+    extractor=SimpleNamespace(extract=lambda media,**kw:(content,"video"))
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),extractor=extractor)
+    assert runner.run_once()
+    assert repo.finished[0][-1] is None
+
+
+def test_failed_media_logs_are_bounded_and_do_not_leak_identifiers(capsys):
+    item=task(author=1004,kind="voice")
+    repo=FakeMediaRepo([item])
+    def fail(_task,**kwargs):
+        raise MediaProcessingError("unsupported_audio")
+    runner=CoachMediaProcessor(repo,config=config(),telegram=object(),
+                               extractor=SimpleNamespace(extract=fail))
+    assert runner.run_once()
+    assert repo.failed==[(1004,"unsupported_audio")]
+    record=json.loads(capsys.readouterr().out)
+    assert record=={
+        "event":"coach_media_outcome","kind":"voice","status":"unsupported",
+        "route":"passive","reason":"unsupported_audio"}
+    serialized=json.dumps(record)
+    assert str(item.author_user_id) not in serialized
+    assert item.file_id not in serialized
+    assert item.source_id not in serialized

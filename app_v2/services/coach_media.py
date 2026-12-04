@@ -36,6 +36,35 @@ class MediaProcessingError(RuntimeError):
     """No private filename, Telegram token, media content or provider errors."""
 
 
+_SAFE_MEDIA_REASONS = frozenset({
+    "source_or_grant_changed", "unsupported_audio", "unsupported_image",
+    "unsupported_video", "unsupported_media", "media_too_large",
+    "document_format_unsupported", "document_unreadable", "document_too_complex",
+    "no_extractable_text", "video_frames_unavailable",
+    "video_decoder_unavailable", "video_duration_unsupported",
+    "audio_duration_unsupported", "transcription_provider_unavailable",
+    "transcription_budget_unavailable", "transcription_usage_outside_bound",
+    "telegram_file_missing", "telegram_file_unavailable",
+    "telegram_file_too_large", "telegram_file_download_failed",
+    "telegram_file_path_invalid", "analysis_unavailable",
+})
+
+
+def _log_media_outcome(kind: str, state: str, *, route: str | None = None,
+                       reason: str | None = None) -> None:
+    """Bounded counters only: no user ID, source, transcript or file reference."""
+    row = {
+        "event": "coach_media_outcome",
+        "kind": kind if kind in {"voice","audio","photo","document","video","video_note"}
+                 else "other",
+        "status": state if state in {"completed","failed","cancelled","unsupported"}
+                  else "failed",
+        "route": route if route in {"direct","auto_report"} else "passive",
+        "reason": reason if reason in _SAFE_MEDIA_REASONS else "none",
+    }
+    print(json.dumps(row,ensure_ascii=False),flush=True)
+
+
 _MAX_FILES = {
     "voice": 15_000_000, "audio": 15_000_000,
     "photo": 5_000_000, "document": 5_000_000,
@@ -51,6 +80,20 @@ def _extension(path: str, details: dict) -> str:
     if not isinstance(filename, str):
         return ""
     return Path(filename.lower()).suffix
+
+
+def _transcription_extension(path: str, details: dict, raw: bytes, kind: str) -> str:
+    """Telegram may return .oga paths for OGG/Opus voice messages.
+
+    OpenAI's file transcription accepts .ogg, not .oga. Rename only when
+    the OggS container signature confirms the format.
+    """
+    extension = _extension(path, details)
+    if extension == ".oga" and raw.startswith(b"OggS"):
+        return ".ogg"
+    if not extension and raw.startswith(b"OggS"):
+        return ".ogg"
+    return extension or (".ogg" if kind == "voice" else ".mp3")
 
 
 def _image_mime(data: bytes) -> str:
@@ -267,9 +310,8 @@ class MediaExtractor:
             content=self._vision(task,[(mime,blob,"photo.jpg")],purpose="media_vision")
             return self._combined(task,content,origin="vision"),"vision"
         if task.kind in {"voice","audio"}:
-            extension=_extension(telegram_path,task.details)
-            if not extension:
-                extension=".ogg" if task.kind=="voice" else ".mp3"
+            extension=_transcription_extension(
+                telegram_path,task.details,blob,task.kind)
             content=self._transcribe(task,blob,extension=extension)
             return self._combined(task,content,origin="speech"),"speech"
         if task.kind=="document":
@@ -337,18 +379,31 @@ class CoachMediaProcessor:
             return False
         if not self.repo.authorized(task):
             self.repo.fail(task,"source_or_grant_changed")
+            _log_media_outcome(task.kind,"cancelled",reason="source_or_grant_changed")
             return True
         try:
             text,origin=self.extractor.extract(task,telegram=self.telegram)
             if not self.repo.authorized(task):
                 self.repo.fail(task,"source_or_grant_changed")
+                _log_media_outcome(task.kind,"cancelled",reason="source_or_grant_changed")
                 return True
             from app_v2.services.coach_ingestor import _reply_to_another_person
             # Speech is allowed to invite a conversation. A photo or PDF
             # description on its own is not a request to intervene; for those
             # types the original human caption decides whether to speak.
-            spoken=text.split("]\n",1)[-1] if task.kind in {"voice","audio"} else ""
-            candidate=spoken if task.kind in {"voice","audio"} else (task.caption or "")
+            if task.kind in {"voice","audio"}:
+                candidate=text.split("]\n",1)[-1]
+            elif task.kind in {"video","video_note"}:
+                # The extractor labels sampled scenes separately from
+                # transcribed speech. Never infer intent from scene descriptions
+                # or activate a silent video with no usable voice track.
+                voice_marker="\nРечь из видео: "
+                spoken=(text.rsplit(voice_marker,1)[-1] if voice_marker in text
+                        else "")
+                candidate=(task.caption or "") + ("\n" if task.caption and spoken
+                                                  else "") + spoken
+            else:
+                candidate=task.caption or ""
             current=SimpleNamespace(message={"text":candidate})
             direct=task.direct or is_coach_addressed(current,self.config)
             mode=None
@@ -357,12 +412,19 @@ class CoachMediaProcessor:
             elif (not task.reply_to_human and candidate
                   and unsolicited_coaching_candidate(current,self.config)):
                 mode="auto_report"
-            self.repo.finish(task,text=text,origin=origin,mode=mode)
+            stored=self.repo.finish(task,text=text,origin=origin,mode=mode)
+            _log_media_outcome(task.kind,"completed" if stored else "cancelled",
+                               route=mode if stored else None,
+                               reason=None if stored else "source_or_grant_changed")
         except (CoachTelegramError,MediaProcessingError,CoachAIError) as exc:
             status=(exc.reason_code if isinstance(exc,CoachTelegramError)
                     else str(exc) if isinstance(exc,MediaProcessingError) else "analysis_unavailable")
             safe=status if re.fullmatch("[a-z_]{1,50}",status) else "analysis_unavailable"
-            self.repo.fail(task,safe,unsupported=("unsupported" in safe or "too_large" in safe))
+            unsupported=("unsupported" in safe or "too_large" in safe)
+            self.repo.fail(task,safe,unsupported=unsupported)
+            _log_media_outcome(task.kind,"unsupported" if unsupported else "failed",
+                               reason=safe)
         except Exception:
             self.repo.fail(task,"analysis_unavailable")
+            _log_media_outcome(task.kind,"failed",reason="analysis_unavailable")
         return True
