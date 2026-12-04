@@ -44,6 +44,7 @@ class CoachConfig:
     max_output_tokens: int | None = None
     ai_timeout_seconds: int = 40
     direct_router_enabled: bool = False
+    direct_router_chat_ids: tuple[int, ...] = ()
 
     @property
     def scope_configured(self) -> bool:
@@ -58,6 +59,11 @@ class CoachConfig:
         if self.group_mode == "joined_groups":
             return True
         return chat_id == self.chat_id and topic_id in self.topic_ids
+
+    def direct_router_for(self, chat_id: int, topic_id: int) -> bool:
+        # Even with the master switch on, an empty allowlist enables no scope.
+        return (self.direct_router_enabled and self.permits_scope(chat_id, topic_id)
+                and chat_id in self.direct_router_chat_ids)
 
     def ai_config(self):
         from app_v2.services.coach_ai import CoachAIConfig
@@ -181,6 +187,21 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
                 raise ValueError
         except ValueError as exc:
             raise CoachConfigurationError("COACH_TOPIC_IDS: positive forum IDs required") from None
+    pilot_chats: tuple[int, ...] = ()
+    if get("COACH_DIRECT_ROUTER_CHAT_IDS"):
+        tokens = env["COACH_DIRECT_ROUTER_CHAT_IDS"].split(",")
+        if len(tokens) > 20:
+            raise CoachConfigurationError("COACH_DIRECT_ROUTER_CHAT_IDS: at most 20 explicit groups")
+        try:
+            if any(re.fullmatch(r"-[1-9][0-9]{0,18}", item.strip()) is None for item in tokens):
+                raise ValueError
+            pilot_chats = tuple(sorted({int(item.strip()) for item in tokens}))
+            if any(not -(2**63 - 1) <= item < 0 for item in pilot_chats):
+                raise ValueError
+        except ValueError:
+            raise CoachConfigurationError("COACH_DIRECT_ROUTER_CHAT_IDS: negative group IDs required") from None
+    if group_mode == "configured" and pilot_chats and pilot_chats != (chat_id,):
+        raise CoachConfigurationError("COACH_DIRECT_ROUTER_CHAT_IDS: configured group mismatch")
     display_name = get("COACH_DISPLAY_NAME") or "Арни"
     aliases = tuple(dict.fromkeys(item.strip().casefold() for item in
                     (get("COACH_ALIASES") or display_name).split(",") if item.strip()))
@@ -210,6 +231,7 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
         max_output_tokens=_integer(env, "COACH_AI_MAX_OUTPUT_TOKENS", maximum=32_000),
         ai_timeout_seconds=_integer(env, "COACH_AI_TIMEOUT_SECONDS", maximum=60, default=40),
         direct_router_enabled=_bool(env, "COACH_DIRECT_ROUTER_ENABLED"),
+        direct_router_chat_ids=pilot_chats,
     )
     if environment == "production" or enabled:
         required = {

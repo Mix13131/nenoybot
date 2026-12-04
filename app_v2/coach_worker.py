@@ -164,7 +164,7 @@ def build_worker(conn, config: CoachConfig, topic: int, *, chat_id: int | None =
         ai = CoachAI(budget, provider or OpenAIResponsesProvider(config.openai_api_key), config.ai_config())
     engine = CoachEngine(archive=SourceArchiveRepository(
                              conn, allow_group_messages=config.group_mode == "joined_groups"), state=repo, ai=ai,
-                         display_name=config.display_name, direct_router_enabled=config.direct_router_enabled)
+                         display_name=config.display_name, direct_router_enabled=config.direct_router_for(chat, topic))
     dialogue = CoachDialogueRepository(conn, chat_id=chat, message_thread_id=topic,
                                        bot_user_id=config.bot_user_id,
                                        transient_ttl_seconds=config.transient_ttl_seconds)
