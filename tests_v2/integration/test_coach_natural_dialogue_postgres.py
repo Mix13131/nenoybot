@@ -556,3 +556,23 @@ def test_rich_report_uses_existing_queue_and_edit_invalidates_it(natural_pilot):
         ('cancelled', None),
     ]
     assert not p.provider.calls
+
+
+def test_partial_video_reason_is_durable_without_unsolicited_reply(natural_pilot):
+    from app_v2.services.coach_media import VideoExtraction
+
+    p=natural_pilot
+    worker=p.workers[TOPIC]
+    worker.media.extractor.extract=lambda task,**kw: VideoExtraction(
+        "Кадры сохранены; аудио временно недоступно.",
+        audio_outcome="transcription_provider_unavailable",
+    )
+    event=_media_update(p,author=AUTHOR,kind="video_note")
+    assert ingest_coach_update(event,conn=p.conn,config=p.config).route=="media"
+    p.drain()
+    row=p.conn.execute(
+        "SELECT status,reason,extracted_text,file_id FROM coach_media_jobs"
+    ).fetchone()
+    assert row==("completed","transcription_provider_unavailable",
+                 "Кадры сохранены; аудио временно недоступно.",None)
+    assert not p.provider.calls and not replies(p)

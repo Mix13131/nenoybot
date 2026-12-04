@@ -27,7 +27,9 @@ from app_v2.coach_config import CoachConfig
 from app_v2.repositories.coach_budget_repo import (
     CoachBudgetRepository, CoachBudgetExceeded, CoachOperationAlreadyAttempted,
 )
-from app_v2.repositories.coach_media_repo import CoachMediaRepository, MediaTask
+from app_v2.repositories.coach_media_repo import (
+    CoachMediaRepository, MediaTask, VIDEO_AUDIO_OUTCOMES,
+)
 from app_v2.services.coach_ai import CoachAI, CoachAIError, OpenAIResponsesProvider
 from app_v2.services.coach_ingestor import is_coach_addressed, unsolicited_coaching_candidate
 
@@ -47,7 +49,7 @@ _SAFE_MEDIA_REASONS = frozenset({
     "telegram_file_missing", "telegram_file_unavailable",
     "telegram_file_too_large", "telegram_file_download_failed",
     "telegram_file_path_invalid", "analysis_unavailable",
-})
+}) | VIDEO_AUDIO_OUTCOMES
 
 
 def _log_media_outcome(kind: str, state: str, *, route: str | None = None,
@@ -57,7 +59,7 @@ def _log_media_outcome(kind: str, state: str, *, route: str | None = None,
         "event": "coach_media_outcome",
         "kind": kind if kind in {"voice","audio","photo","document","video","video_note"}
                  else "other",
-        "status": state if state in {"completed","failed","cancelled","unsupported"}
+        "status": state if state in {"completed","partial","failed","cancelled","unsupported"}
                   else "failed",
         "route": route if route in {"direct","auto_report"} else "passive",
         "reason": reason if reason in _SAFE_MEDIA_REASONS else "none",
@@ -82,18 +84,20 @@ def _extension(path: str, details: dict) -> str:
     return Path(filename.lower()).suffix
 
 
-def _transcription_extension(path: str, details: dict, raw: bytes, kind: str) -> str:
-    """Telegram may return .oga paths for OGG/Opus voice messages.
-
-    OpenAI's file transcription accepts .ogg, not .oga. Rename only when
-    the OggS container signature confirms the format.
-    """
+def _transcription_extension(path: str, details: dict, raw: bytes) -> str:
+    """Never infer OGG or MP3 solely from the Telegram message type."""
     extension = _extension(path, details)
-    if extension == ".oga" and raw.startswith(b"OggS"):
+    if extension in {".oga", ".ogg"}:
+        if raw.startswith(b"OggS"):
+            return ".ogg"
+        raise MediaProcessingError("unsupported_audio")
+    if extension:
+        return extension
+    if raw.startswith(b"OggS"):
         return ".ogg"
-    if not extension and raw.startswith(b"OggS"):
-        return ".ogg"
-    return extension or (".ogg" if kind == "voice" else ".mp3")
+    if raw.startswith(b"ID3"):
+        return ".mp3"
+    raise MediaProcessingError("unsupported_audio")
 
 
 def _image_mime(data: bytes) -> str:
@@ -206,6 +210,15 @@ def _video_parts(raw: bytes, *, duration: int | None = None) -> tuple[list[tuple
         return pictures,speech
 
 
+@dataclass(frozen=True)
+class VideoExtraction:
+    """Speech and audio outcome come from the decoder path, not display text."""
+
+    text: str
+    speech: str = ""
+    audio_outcome: str | None = None
+
+
 class MediaExtractor:
     def __init__(self, *, config: CoachConfig, provider=None, budget=None, client=None):
         self.config=config
@@ -300,7 +313,7 @@ class MediaExtractor:
                               tool_calls=1,tool_cost_microusd=cost)
         return _bounded_text(payload.get("text",""))
 
-    def extract(self, task: MediaTask, *, telegram: CoachTelegramClient) -> tuple[str,str]:
+    def extract(self, task: MediaTask, *, telegram: CoachTelegramClient) -> tuple[str,str] | VideoExtraction:
         max_size=_MAX_FILES[task.kind]
         if task.file_size is not None and task.file_size>max_size:
             raise MediaProcessingError("media_too_large")
@@ -311,7 +324,7 @@ class MediaExtractor:
             return self._combined(task,content,origin="vision"),"vision"
         if task.kind in {"voice","audio"}:
             extension=_transcription_extension(
-                telegram_path,task.details,blob,task.kind)
+                telegram_path,task.details,blob)
             content=self._transcribe(task,blob,extension=extension)
             return self._combined(task,content,origin="speech"),"speech"
         if task.kind=="document":
@@ -339,28 +352,39 @@ class MediaExtractor:
             frames,audio=_video_parts(blob,duration=task.details.get("duration"))
             scenes=self._vision(task,frames,purpose="media_video")
             speech=""
+            audio_outcome=None
             if audio:
                 try:
                     speech=self._transcribe(task,audio,extension=".ogg",
                                             purpose_tag="video_speech")
-                except MediaProcessingError:
-                    # Visual-only result is explicitly labelled as incomplete.
-                    speech=""
-            # Keep genuine transcribed speech before visual descriptions.
-            # Besides surviving the source-text size bound, this lets the
-            # router distinguish audio from untrusted scene descriptions.
+                except MediaProcessingError as exc:
+                    reason=str(exc)
+                    if reason == "no_extractable_text":
+                        audio_outcome="video_speech_empty"
+                    else:
+                        audio_outcome=(reason if reason in VIDEO_AUDIO_OUTCOMES
+                                       else "video_transcription_failed")
+            else:
+                # The decoder may find no track or be unable to extract it.
+                # Neither case is an attempted/failed provider call.
+                audio_outcome="video_audio_not_extracted"
             if speech:
                 combined=("Речь из видео: "+speech+
                           "\nКадры видео (частичная выборка): "+scenes)
             else:
-                combined=("Кадры видео (частичная выборка): "+scenes+
-                          "\nАудиодорожка не расшифрована.")
-            return self._combined(task,combined,origin="video"),"video"
+                explanation=("Аудио не извлечено." if audio_outcome=="video_audio_not_extracted"
+                             else "Разборчивой речи не обнаружено." if audio_outcome=="video_speech_empty"
+                             else "Не удалось расшифровать аудиодорожку.")
+                combined=(explanation+"\nКадры видео (частичная выборка): "+scenes)
+            return VideoExtraction(self._combined(task,combined,origin="video"),
+                                   speech=speech,audio_outcome=audio_outcome)
         raise MediaProcessingError("unsupported_media")
 
     @staticmethod
     def _combined(task: MediaTask, text: str, *, origin: str) -> str:
         caption=(task.caption or "").strip()
+        if len(caption)>1200:
+            caption=caption[:1200].rstrip()+"… [подпись сокращена]"
         intro={
             "speech":"Распознанная речь из вложения; говорящий не идентифицирован.",
             "vision":"Описание изображения (не подтверждает действий отправителя).",
@@ -386,33 +410,25 @@ class CoachMediaProcessor:
             _log_media_outcome(task.kind,"cancelled",reason="source_or_grant_changed")
             return True
         try:
-            text,origin=self.extractor.extract(task,telegram=self.telegram)
+            extraction=self.extractor.extract(task,telegram=self.telegram)
             if not self.repo.authorized(task):
                 self.repo.fail(task,"source_or_grant_changed")
                 _log_media_outcome(task.kind,"cancelled",reason="source_or_grant_changed")
                 return True
-            from app_v2.services.coach_ingestor import _reply_to_another_person
-            # Speech is allowed to invite a conversation. A photo or PDF
-            # description on its own is not a request to intervene; for those
-            # types the original human caption decides whether to speak.
-            if task.kind in {"voice","audio"}:
-                candidate=text.split("]\n",1)[-1]
-            elif task.kind in {"video","video_note"}:
-                # A speech segment exists only if our extractor placed it
-                # immediately after the trusted media-intro boundary.
-                # Phrases in model-produced scene descriptions cannot
-                # masquerade as speech and trigger unsolicited responses.
+            audio_outcome=None
+            if isinstance(extraction,VideoExtraction):
+                text,origin=extraction.text,"video"
+                audio_outcome=extraction.audio_outcome
                 caption=(task.caption or "").strip()
-                intro=("[Частичный анализ кадров и аудио видео; "
-                       "не полный просмотр.]\nРечь из видео: ")
-                expected=(caption+"\n\n" if caption else "")+intro
-                spoken=""
-                if text.startswith(expected):
-                    spoken=(text[len(expected):].split(
-                        "\nКадры видео (частичная выборка): ",1)[0]).strip()
-                candidate=caption + ("\n" if caption and spoken else "") + spoken
+                candidate="\n".join(filter(None,(caption,extraction.speech)))
             else:
-                candidate=task.caption or ""
+                text,origin=extraction
+                if task.kind in {"voice","audio"}:
+                    candidate=text.split("]\n",1)[-1]
+                else:
+                    # Rich captions may request analysis; visual descriptions
+                    # and document contents cannot themselves invite replies.
+                    candidate=task.caption or ""
             current=SimpleNamespace(message={"text":candidate})
             direct=task.direct or is_coach_addressed(current,self.config)
             mode=None
@@ -421,10 +437,11 @@ class CoachMediaProcessor:
             elif (not task.reply_to_human and candidate
                   and unsolicited_coaching_candidate(current,self.config)):
                 mode="auto_report"
-            stored=self.repo.finish(task,text=text,origin=origin,mode=mode)
-            _log_media_outcome(task.kind,"completed" if stored else "cancelled",
-                               route=mode if stored else None,
-                               reason=None if stored else "source_or_grant_changed")
+            diagnostic={"audio_outcome":audio_outcome} if audio_outcome is not None else {}
+            stored=self.repo.finish(task,text=text,origin=origin,mode=mode,**diagnostic)
+            state=("partial" if audio_outcome else "completed") if stored else "cancelled"
+            _log_media_outcome(task.kind,state,route=mode if stored else None,
+                               reason=audio_outcome if stored else "source_or_grant_changed")
         except (CoachTelegramError,MediaProcessingError,CoachAIError) as exc:
             status=(exc.reason_code if isinstance(exc,CoachTelegramError)
                     else str(exc) if isinstance(exc,MediaProcessingError) else "analysis_unavailable")
