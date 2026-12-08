@@ -42,7 +42,10 @@ _NEW_QUESTION = re.compile(
     r"(?:[,;.!—]\s*|\b(?:но|а|ещ[её])\s+)" + _POLITE_PREFIX +
     # A bare «давай» can invite ending the conversation, not another answer.
     r"(?:давай\s+(?:лучше\s+)?" + _POLITE_PREFIX + r")?"
-    r"(?:" + _REQUEST_ACTIONS + r")\b"
+    r"(?:" + _REQUEST_ACTIONS + r")\b|"
+    # Explicit request for an alternative after declining the previous answer.
+    r"(?:[,;.!—]\s*|\b(?:но|а|ещ[её])\s+)" + _POLITE_PREFIX +
+    r"давай\s+(?:лучше\s+)?(?:другой|ещ[её]\s+один|следующий|новый)\s+вариант\b"
 )
 
 

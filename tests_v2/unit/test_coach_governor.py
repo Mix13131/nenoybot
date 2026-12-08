@@ -198,7 +198,7 @@ def test_worker_rejects_legacy_direct_even_when_its_text_looks_addressed():
 @pytest.mark.parametrize("verb",[
     "помоги","помогите","подскажи","подскажите","объясни","объясните","расскажи","расскажите",
     "сравни","разбери","проанализируй","посоветуй","найди","покажи","прочитай","посмотри",
-    "проверь","оцени","сделай","прокомментируй","дай","скажи","напиши","предложи","можешь","можете","давай покажи",
+    "проверь","оцени","сделай","прокомментируй","дай","скажи","напиши","предложи","можешь","можете","давай","давай покажи",
 ])
 def test_recognized_request_verbs_consistent_after_vocative_and_closure(verb):
     for polite in ("","пожалуйста "):
@@ -225,3 +225,14 @@ def test_governor_decline_with_davai_is_not_a_new_request(body):
 
 def test_governor_davai_standalone_address_remains_direct():
     assert decide_turn({"text":"Арни давай другой вариант"},CFG,"request_only").route=="direct"
+
+
+@pytest.mark.parametrize("body",[
+    "Я уже разобрался, но пожалуйста давай другой вариант.",
+    "Не надо, давай лучше другой вариант.",
+    "Не надо, давай ещё один вариант.",
+    "Вопрос решён, давай покажи другой вариант.",
+])
+def test_governor_decline_with_explicit_alternative_continues(body):
+    for mode in ("room","request_only"):
+        assert decide_turn({"text":body,"reply_to_message":BOT_REPLY},CFG,mode).route=="direct"
