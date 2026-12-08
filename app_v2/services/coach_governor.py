@@ -32,7 +32,7 @@ _DECLINE = re.compile(
 )
 _NEW_QUESTION = re.compile(r"(?i)(?:\?|\b(?:а\s+(?:как|что|почему|можешь)|"
                            r"но\s+(?:подскажи|помоги|объясни|разбери|можешь)|"
-                           r"ещ[её]\s+(?:вопрос|подскажи|помоги|объясни))\b|[,;.!—]\s*(?:дай|покажи|скажи|напиши|подскажи|помоги|объясни|разбери|сделай|посмотри|проверь|оцени)\b)")
+                           r"ещ[её]\s+(?:вопрос|подскажи|помоги|объясни))\b|[,;.!—]\s*(?:дай|покажи|скажи|напиши|подскажи|помоги|объясни|разбери|сделай|посмотри|проверь|оцени|предложи|сравни|найди|расскажи|прокомментируй)\b)")
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,9 @@ def _reply_target(message: dict) -> dict | None:
     return reply.get("from") if isinstance(reply.get("from"), dict) else {}
 
 
+_RELATIVE_CLAUSE = re.compile(r"(?i)^(?:котор[а-яё]+|чей|чья|чь[её]|чьи)\b")
+
+
 def _leading_address(text: str, config) -> tuple[bool, str]:
     username = (getattr(config, "bot_username", None) or "").lstrip("@")
     aliases = tuple(getattr(config, "aliases", ())) + (("@" + username,) if username else ())
@@ -89,6 +92,7 @@ def _leading_address(text: str, config) -> tuple[bool, str]:
             # A mention or a vocative is an address. "Арни мешает" is not.
             direct = (not body or tail.lstrip().startswith((",", ":", "!", "?", "—"))
                       or bool(_ASK.match(body)))
+            direct = direct and not _RELATIVE_CLAUSE.match(body)
             return direct, body if direct else text
     return False, text
 
@@ -111,7 +115,8 @@ def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool]:
         prefix = text[:mention.start()].strip()
         suffix = text[mention.end():].lstrip()
         if (prefix and _address_prefix(prefix) and
-                (not suffix or suffix.startswith((",", ":", "!", "?", "—")))):
+                (not suffix or suffix.startswith((",", ":", "!", "?", "—")))
+                and not _RELATIVE_CLAUSE.match(suffix.lstrip(" ,:!?.—-"))):
             leading_entity = True
     other_target = any(m.group(1).casefold() != username and _address_prefix(text[:m.start()])
                        for m in _USERNAME.finditer(text))
@@ -134,6 +139,12 @@ def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool]:
                         prefix = encoded[:offset*2].decode("utf-16-le")
                         span = encoded[offset*2:(offset+length)*2].decode("utf-16-le")
                         target = _address_prefix(prefix) and bool(span.strip())
+                        if type(identity) is int and bot_id is not None and identity == bot_id:
+                            suffix = encoded[(offset+length)*2:].decode("utf-16-le").lstrip()
+                            target = target and not _RELATIVE_CLAUSE.match(suffix.lstrip(" ,:!?.—-"))
+                            if not prefix.strip():
+                                target = target and (not suffix or suffix.startswith((",", ":", "!", "?", "—"))
+                                                     or bool(_ASK.match(suffix)))
                 except UnicodeError:
                     pass
             if type(identity) is int and bot_id is not None and identity == bot_id:
@@ -163,7 +174,12 @@ def decide_turn(message: dict, config, mode: ConversationLocation, *, media=Fals
     # precedence over a coincidentally matching display name or alias.
     # A specific vocative overrides an enclosing reply to another person.
     # An incidental mention of the bot never overrides another addressee.
-    direct = bool(not other_target and (leading or explicit_direct or
+    username = (getattr(config, "bot_username", None) or "").lstrip("@")
+    # Explicit slash command addressed to this bot remains a deliberate
+    # privacy/control request even when sent in reply to a human message.
+    targeted_command = bool(username and re.match(
+        r"(?i)^/[a-z0-9_]+@" + re.escape(username) + r"(?=$|\s)", text))
+    direct = bool(not other_target and (leading or explicit_direct or targeted_command or
                   leading_entity or (replied_to_bot and not protected)))
     if not direct and mode != "room" and other_named:
         protected = True

@@ -746,3 +746,16 @@ def test_governor_legacy_writer_receipt_default_does_not_authorize_output(natura
                    (123456,CHAT,TOPIC))
     assert p.conn.execute("SELECT governor_admitted FROM coach_ingest_receipts WHERE telegram_update_id=123456").fetchone()==(False,)
     assert not p.repo.governed_receipt(123456)
+
+def test_governor_targeted_forget_command_is_not_blocked_by_human_reply(natural_pilot):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    event,initial=send("Синтетическая запись.")
+    assert initial.archived
+    _,forgot=send("/forget@synthetic_natural_bot",reply_to_message={
+        "message_id":event["message"]["message_id"],"from":{"id":AUTHOR+1,"is_bot":False}})
+    assert forgot.route=="control"
+    drain()
+    assert not p.repo.permissions(AUTHOR).retain_source
+    assert p.conn.execute("SELECT is_deleted FROM source_archive_messages WHERE telegram_message_id=%s",
+                          (event["message"]["message_id"],)).fetchone()==(True,)

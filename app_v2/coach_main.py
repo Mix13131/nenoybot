@@ -54,7 +54,7 @@ def create_app(config: CoachConfig | None = None, *, connection_factory: Callabl
                     conn.execute("SELECT budget_mode,cap_microusd FROM coach_budget_days LIMIT 0")
                     conn.execute("SELECT 1 FROM coach_ai_operations LIMIT 0")
                 conn.execute("SELECT extracted_text,status FROM coach_media_jobs LIMIT 0")
-            conn.execute("SELECT governor_admitted FROM coach_ingest_receipts LIMIT 0")
+                conn.execute("SELECT governor_admitted FROM coach_ingest_receipts LIMIT 0")
         except Exception:
             raise HTTPException(503, "Coach database is not ready") from None
         return {"status": "ready", "service": "coach-web", "enabled": config.enabled,
