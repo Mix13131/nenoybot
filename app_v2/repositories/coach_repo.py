@@ -47,7 +47,7 @@ _DECISION_REASONS = frozenset({
     "CoachBudgetExceeded", "CoachOperationAlreadyAttempted",
     "verified_public_web_research", "web_search_unverified",
     "web_search_temporarily_unavailable", "web_search_response_invalid",
-    "invalid_web_response", "governor_invitation_superseded",
+    "invalid_web_response", "governor_request_required",
 })
 
 
@@ -521,27 +521,7 @@ class CoachRepository:
                  message.occurred_at, message.telegram_update_id),
             )
 
-    def invitation_is_current(self, job_id: str, *, not_before: int) -> bool:
-        """Use received-event metadata in the exact topic, not other authors' text."""
-        if type(not_before) is not int or not 0 < not_before <= 4102444800:
-            return False
-        return self.conn.execute(
-            """SELECT 1 FROM coach_jobs j JOIN coach_ingest_receipts origin
-               ON origin.telegram_update_id=j.telegram_update_id
-                 AND origin.chat_id=j.chat_id AND origin.message_thread_id=j.message_thread_id
-               WHERE j.id=%s AND j.chat_id=%s AND j.message_thread_id=%s AND j.mode='auto_report'
-                 AND origin.received_at>=to_timestamp(%s) AND j.created_at>=to_timestamp(%s)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM coach_ingest_receipts newer
-                     WHERE newer.chat_id=origin.chat_id AND newer.message_thread_id=origin.message_thread_id
-                       AND (newer.received_at,newer.telegram_update_id) >
-                           (origin.received_at,origin.telegram_update_id))""",
-            (job_id,self.chat_id,self.message_thread_id,not_before,not_before),
-        ).fetchone() is not None
-
-    def claim_job(self, *, lease_seconds: int = 120, now=None, auto_grace_seconds: int = 0) -> CoachJob | None:
-        if type(auto_grace_seconds) is not int or not 0 <= auto_grace_seconds <= 60:
-            raise ValueError("Invalid automatic invitation grace")
+    def claim_job(self, *, lease_seconds: int = 120, now=None) -> CoachJob | None:
         at = _now(now)
         with self.conn.transaction():
             self.conn.execute(
@@ -552,16 +532,13 @@ class CoachRepository:
             token = uuid4().hex
             row = self.conn.execute(
                 """WITH candidate AS (SELECT id FROM coach_jobs WHERE chat_id=%s AND message_thread_id=%s
-                   AND status='pending' AND expires_at>%s
-                   AND (%s=0 OR mode<>'auto_report' OR created_at<=%s)
-                   ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
+                   AND status='pending' AND expires_at>%s ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
                    UPDATE coach_jobs j SET status='processing',lease_token=%s,lease_until=%s,attempts=attempts+1
                    FROM candidate WHERE j.id=candidate.id
                    RETURNING j.id,j.chat_id,j.message_thread_id,j.author_user_id,j.telegram_update_id,
                      j.telegram_message_id,j.mode,j.current_text,j.source_checksum,j.source_id,j.consent_version,
                      j.lease_token,j.occurred_at,j.window_days,j.public_confirmed,j.recovery_attempt""",
-                (self.chat_id,self.message_thread_id,at,auto_grace_seconds,at-timedelta(seconds=auto_grace_seconds),
-                 token,at+timedelta(seconds=lease_seconds)),
+                (self.chat_id,self.message_thread_id,at,token,at+timedelta(seconds=lease_seconds)),
             ).fetchone()
             return CoachJob(*row) if row else None
 
@@ -751,8 +728,7 @@ class CoachRepository:
             return CoachOutput(*data)
 
     def deliver_output(self, output: CoachOutput, sender_callback: Callable[[CoachOutput],dict], *,
-                       now=None, on_sent: Callable[[CoachOutput,dict],None] | None = None,
-                       publication_guard: Callable[[],bool] | None = None) -> str:
+                       now=None, on_sent: Callable[[CoachOutput,dict],None] | None = None) -> str:
         """Lock permission + exact sources through the short synchronous send.
 
         A revoke waits for an already-in-flight HTTP send, and blocks all future
@@ -800,8 +776,6 @@ class CoachRepository:
                         allowed = False
                     allowed=allowed and all(self._prepared_experiment_valid(
                         output.author_user_id,identifier,output.source_proofs) for identifier in experiments)
-                if allowed and publication_guard is not None:
-                    allowed = publication_guard()
                 if not allowed:
                     self._finish_output(output.id,"cancelled")
                     return "cancelled"

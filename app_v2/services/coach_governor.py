@@ -5,35 +5,26 @@ from dataclasses import dataclass
 import re
 from typing import Literal
 
-GovernorMode = Literal["legacy", "observe", "balanced", "dialogue"]
-_ROUTE = Literal["passive", "direct", "auto_report"]
+ConversationLocation = Literal["legacy", "request_only", "room"]
+_ROUTE = Literal["passive", "direct"]
 
 _USERNAME = re.compile(r"(?<![\w@])@([A-Za-z0-9_]{5,32})(?![A-Za-z0-9_])")
 _ASK = re.compile(
     r"(?i)^(?:помоги(?:те)?|подскажи(?:те)?|объясни(?:те)?|расскажи(?:те)?|"
-    r"сравни|разбери|проанализируй|посоветуй|найди|покажи|прочитай|"
+    r"сравни|разбери|проанализируй|посоветуй|найди|покажи|прочитай|посмотри|проверь|оцени|сделай|прокомментируй|"
     r"можешь|можете|давай|как\b|почему\b|что\b|зачем\b|где\b|когда\b|"
     r"не\s+(?:надо|нужно|комментируй|отвечай|запоминай)|пока\b|стоп\b|"
     r"продолжай\b|забудь\b|спасибо\b|привет\b)"
 )
-_GROUP_INVITE = re.compile(
-    r"(?i)^(?:\s*[^\w\n]{0,5}\s*)?"
-    r"(?:(?:ребята|друзья|коллеги|всем)\s*[,!:—-]?\s*(?:подскажите|помогите|"
-    r"есть\s+идеи|как\s+лучше|что\s+посоветуете)|"
-    r"(?:может\s+)?кто[- ]нибудь\s+(?:может\s+)?(?:помо[гчж]|подскаж|знает|посовет)|"
-    r"есть\s+у\s+кого[- ](?:нибудь|то)\s+(?:идеи|совет|опыт))"
-)
 _CLOSURE = re.compile(
     r"(?i)^(?:спасибо(?:\s+большое)?|благодарю|понятно|ясно|ок(?:ей)?|"
-    r"договорились|принял(?:а)?|всё\s+понятно|доброй\s+ночи|спокойной\s+ночи|"
+    r"договорились|принял(?:а)?|стоп|хватит|всё\s+понятно|доброй\s+ночи|спокойной\s+ночи|"
     r"на\s+сегодня\s+вс[её]|пока\s+вс[её]|вопрос\s+(?:уже\s+)?реш[её]н|"
     r"(?:пока\s+)?не\s+(?:надо|нужно)|нет\s*[, ]*спасибо)"
     r"(?:[\s,!?.—:…]*(?:спасибо|благодарю|вс[её]\s+(?:понятно|отлично)|"
     r"вопрос\s+(?:уже\s+)?реш[её]н|пока\s+не\s+надо|не\s+надо|"
     r"не\s+нужно|договорились|доброй\s+ночи))*[\s,!?.—…🙂👍🙏❤️]*$"
 )
-_SOCIAL = re.compile(r"(?i)^(?:привет|доброе\s+утро|добрый\s+(?:день|вечер)|"
-                     r"ага|угу|да|нет|круто|класс|супер|согласен(?:а)?|ха(?:ха)*)[\s!?.🙂👍❤️]*$")
 _DECLINE = re.compile(
     r"(?i)^(?:(?:дружище|бро|друг|приятель)\s*[,!:.]\s*)?"
     r"(?:(?:нет\s*[, ]*спасибо)|(?:пока\s+)?не\s+(?:надо|нужно)|"
@@ -41,8 +32,7 @@ _DECLINE = re.compile(
 )
 _NEW_QUESTION = re.compile(r"(?i)(?:\?|\b(?:а\s+(?:как|что|почему|можешь)|"
                            r"но\s+(?:подскажи|помоги|объясни|разбери|можешь)|"
-                           r"ещ[её]\s+(?:вопрос|подскажи|помоги|объясни))\b)")
-_LINK_ONLY = re.compile(r"(?i)^https?://\S+\s*$")
+                           r"ещ[её]\s+(?:вопрос|подскажи|помоги|объясни))\b|[,;.!—]\s*(?:дай|покажи|скажи|напиши|подскажи|помоги|объясни|разбери|сделай|посмотри|проверь|оцени)\b)")
 
 
 @dataclass(frozen=True)
@@ -53,15 +43,21 @@ class TurnDecision:
     protected: bool = False
 
 
-def scope_mode(config, chat_id: int, topic_id: int) -> GovernorMode:
-    """The candidate is off unless one exact group is configured."""
-    if getattr(config, "governor_chat_id", None) != chat_id:
+def scope_mode(config, chat_id: int, topic_id: int) -> ConversationLocation:
+    """One designated room. All other admitted scopes are request-only.
+
+    No room pair means the candidate remains disabled. The room must never
+    be identified by its title or by a topic ID without the matching chat ID.
+    """
+    room_chat = getattr(config, "governor_chat_id", None)
+    room_topic = getattr(config, "governor_room_topic_id", None)
+    if room_chat is None and room_topic is None:
         return "legacy"
-    if topic_id in config.governor_dialogue_topic_ids:
-        return "dialogue"
-    if topic_id in config.governor_balanced_topic_ids:
-        return "balanced"
-    return "observe"
+    if (type(room_chat) is not int or room_chat >= 0
+            or type(room_topic) is not int or room_topic <= 0):
+        # A partial/invalid runtime configuration must not broaden initiative.
+        return "request_only"
+    return "room" if (chat_id, topic_id) == (room_chat, room_topic) else "request_only"
 
 
 def _body(message: dict) -> str:
@@ -77,7 +73,7 @@ def _reply_target(message: dict) -> dict | None:
             and type(message.get("message_thread_id")) is int
             and reply.get("message_id") == message["message_thread_id"]):
         return None
-    return reply.get("from") if isinstance(reply.get("from"), dict) else None
+    return reply.get("from") if isinstance(reply.get("from"), dict) else {}
 
 
 def _leading_address(text: str, config) -> tuple[bool, str]:
@@ -97,13 +93,20 @@ def _leading_address(text: str, config) -> tuple[bool, str]:
     return False, text
 
 
-def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool]:
+def _address_prefix(prefix: str) -> bool:
+    prefix = prefix.strip()
+    return not prefix or (len(prefix) <= 32 and prefix.endswith(",") and bool(_ASK.match(prefix)))
+
+
+def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool, bool]:
     username = (getattr(config, "bot_username", None) or "").lstrip("@").casefold()
     bot_id = getattr(config, "bot_user_id", None)
     names = {m.group(1).casefold() for m in _USERNAME.finditer(text)}
     bot_named = bool(username and username in names)
     other_named = bool(names - ({username} if username else set()))
     leading_entity = False
+    other_target = any(m.group(1).casefold() != username and _address_prefix(text[:m.start()])
+                       for m in _USERNAME.finditer(text))
     for key in ("entities", "caption_entities"):
         entities = message.get(key)
         if not isinstance(entities, list):
@@ -113,31 +116,28 @@ def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool]:
                 continue
             user = entity.get("user")
             identity = user.get("id") if isinstance(user, dict) else None
+            offset, length = entity.get("offset"), entity.get("length")
+            raw = (message.get("text") or message.get("caption") or "")
+            target = False
+            if isinstance(raw, str) and type(offset) is int and type(length) is int:
+                try:
+                    encoded = raw.encode("utf-16-le")
+                    if 0 <= offset < offset + length <= len(encoded)//2:
+                        prefix = encoded[:offset*2].decode("utf-16-le")
+                        span = encoded[offset*2:(offset+length)*2].decode("utf-16-le")
+                        target = _address_prefix(prefix) and bool(span.strip())
+                except UnicodeError:
+                    pass
             if type(identity) is int and bot_id is not None and identity == bot_id:
                 bot_named = True
-                offset, length = entity.get("offset"), entity.get("length")
-                # Offsets are UTF-16 units. Require a real leading span.
-                raw = (message.get("text") or message.get("caption") or "")
-                if isinstance(raw, str) and type(offset) is int and type(length) is int:
-                    try:
-                        encoded = raw.encode("utf-16-le")
-                        if 0 <= offset < offset + length <= len(encoded)//2:
-                            prefix = encoded[:offset*2].decode("utf-16-le")
-                            span = encoded[offset*2:(offset+length)*2].decode("utf-16-le")
-                            leading_entity |= not prefix.strip() and bool(span.strip())
-                    except UnicodeError:
-                        pass
+                leading_entity |= target
             else:
                 other_named = True
-    return bot_named, other_named, leading_entity
+                other_target |= target
+    return bot_named, other_named, leading_entity, other_target
 
 
-def is_group_invitation(text: str) -> bool:
-    return bool(isinstance(text, str) and _GROUP_INVITE.search(text.strip())
-                and not _USERNAME.search(text) and not re.search(r"https?://", text, re.I))
-
-
-def decide_turn(message: dict, config, mode: GovernorMode, *, media=False,
+def decide_turn(message: dict, config, mode: ConversationLocation, *, media=False,
                 explicit_direct=False, protected=False) -> TurnDecision:
     if mode == "legacy":
         raise ValueError("Legacy routing must use the existing intake policy")
@@ -147,35 +147,30 @@ def decide_turn(message: dict, config, mode: GovernorMode, *, media=False,
     bot_id = getattr(config, "bot_user_id", None)
     replied_to_bot = bool(reply and bot_id is not None and reply.get("id") == bot_id
                           and reply.get("is_bot") is True)
-    replied_to_other = bool(reply and not replied_to_bot)
-    bot_named, other_named, leading_entity = _mention_flags(message, config, text)
-    protected = bool(protected or replied_to_other or other_named)
+    replied_to_other = reply is not None and not replied_to_bot
+    bot_named, other_named, leading_entity, other_target = _mention_flags(message, config, text)
+    # A reference to another person inside the dedicated room can be a
+    # subject of conversation. In other topics require an unambiguous address.
+    protected = bool(protected or replied_to_other or
+                     (other_target if mode == "room" else other_named))
     # A specific vocative overrides an enclosing reply to another person.
     # An incidental mention of the bot never overrides another addressee.
     direct = bool(leading or explicit_direct or
                   (not protected and (replied_to_bot or leading_entity or
                                       (bot_named and bool(_ASK.match(text))))))
-    if direct and body and (_CLOSURE.fullmatch(body) or
+    in_room = mode == "room" and not protected
+    if (direct or in_room) and body and (_CLOSURE.fullmatch(body) or
                             (_DECLINE.match(body) and not _NEW_QUESTION.search(body))):
-        return TurnDecision("passive", "governor_closed", True, protected)
+        return TurnDecision("passive", "governor_closed", direct, protected)
     if direct:
         return TurnDecision("direct", "governor_direct", True, protected)
     if protected:
         return TurnDecision("passive", "governor_human_conversation", False, True)
-    if not text or _CLOSURE.fullmatch(text) or _SOCIAL.fullmatch(text) or _LINK_ONLY.fullmatch(text):
-        return TurnDecision("passive", "governor_social_or_empty")
-    # Derived media never turns a passive upload into unsolicited coaching.
-    if media:
-        return TurnDecision("passive", "governor_media_observe")
-    if mode == "dialogue":
-        # A dedicated, explicitly configured room can accept substantive
-        # natural-language turns without requiring a name on every message.
-        if len(text) >= 24 or _ASK.match(text) or "?" in text:
-            return TurnDecision("direct", "governor_dialogue_room")
-        return TurnDecision("passive", "governor_social_or_empty")
-    if mode == "balanced" and is_group_invitation(text):
-        return TurnDecision("auto_report", "governor_group_invitation")
-    return TurnDecision("passive", "governor_observe")
+    if in_room and (media or any(char.isalnum() for char in text) or "?" in text):
+        # The room itself is an invitation. Short replies, greetings and
+        # attachments do not require a bot mention or any length threshold.
+        return TurnDecision("direct", "governor_room")
+    return TurnDecision("passive", "governor_request_required")
 
 
 def compact_reply(messages, experiment_links):

@@ -354,10 +354,12 @@ class CoachMediaProcessor:
             governor_mode = scope_mode(self.config, task.chat_id, task.message_thread_id)
             mode=None
             if governor_mode != "legacy":
-                turn = decide_turn(current.message, self.config, governor_mode, media=True,
+                # A new room upload carries explicit_direct from intake. Do not
+                # retroactively treat an older passive media job as an invitation.
+                turn = decide_turn(current.message, self.config, "request_only", media=True,
                                    explicit_direct=task.direct, protected=task.reply_to_human)
                 if task.direct and task.caption and task.caption.strip():
-                    caption_turn = decide_turn({"text":task.caption}, self.config, governor_mode,
+                    caption_turn = decide_turn({"text":task.caption}, self.config, "request_only",
                                                media=True, explicit_direct=True,
                                                protected=task.reply_to_human)
                     if caption_turn.route == "direct":

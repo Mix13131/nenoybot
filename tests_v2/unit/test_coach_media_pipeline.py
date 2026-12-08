@@ -280,8 +280,7 @@ def test_governed_media_never_invites_itself_but_keeps_explicit_requests():
     third=task(author=1003,kind="voice",caption="Арни, расшифруй",direct=True)
     cfg=config()
     cfg.governor_chat_id=first.chat_id
-    cfg.governor_balanced_topic_ids=(first.message_thread_id,)
-    cfg.governor_dialogue_topic_ids=()
+    cfg.governor_room_topic_id=first.message_thread_id+1
     repo=FakeMediaRepo([first,second,third])
     extractor=SimpleNamespace(extract=lambda media,**kw: (
         "Я сегодня заметил, что рабочий план нужно уточнить." if media.author_user_id==1001

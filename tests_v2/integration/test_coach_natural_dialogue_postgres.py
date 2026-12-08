@@ -533,10 +533,9 @@ def test_media_revoked_while_working_does_not_persist_transcript(natural_pilot):
 
 
 # Conversation Governor: all actors and message bodies below are invented.
-def _governed_pilot(p, *, balanced=(), dialogue=()):
+def _governed_pilot(p, *, room=OTHER_TOPIC):
     from dataclasses import replace
-    cfg=replace(p.config, governor_chat_id=CHAT, governor_start_epoch=1,
-                governor_balanced_topic_ids=balanced,governor_dialogue_topic_ids=dialogue)
+    cfg=replace(p.config, governor_chat_id=CHAT, governor_room_topic_id=room)
     workers={topic:build_worker(p.conn,cfg,topic,sender=p.sender,provider=p.provider)
              for topic in cfg.topic_ids}
     def send(text, **kw):
@@ -551,7 +550,7 @@ def _governed_pilot(p, *, balanced=(), dialogue=()):
 
 def test_governor_archive_is_independent_and_directs_are_not_rate_limited(natural_pilot):
     p=natural_pilot
-    cfg,workers,send,drain=_governed_pilot(p,balanced=(OTHER_TOPIC,))
+    cfg,workers,send,drain=_governed_pilot(p)
     for author in (AUTHOR,AUTHOR+1):
         _,result=send("Отчёт за день: завершил синтетическую задачу.",author=author)
         assert result.archived and not result.queued
@@ -567,37 +566,59 @@ def test_governor_archive_is_independent_and_directs_are_not_rate_limited(natura
     assert all(o.text=="Первая мысль.\n\nВторая мысль." and o.source_proofs for o in replies(p))
 
 
-def test_governor_balanced_waits_and_yields_to_new_same_topic_receipt(natural_pilot):
+def test_governor_outside_room_never_queues_unsolicited_questions(natural_pilot):
     p=natural_pilot
-    cfg,workers,send,drain=_governed_pilot(p,balanced=(TOPIC,))
-    _,result=send("Коллеги, подскажите, как лучше провести встречу?")
-    assert result.archived and result.queued
-    assert not workers[TOPIC].run_once(), "grace should leave the fresh automatic job unclaimed"
-    assert not p.provider.calls
-    _,result=send("Я могу помочь с этим вопросом.",author=AUTHOR+1)
-    assert result.archived and not result.queued
-    p.conn.execute("UPDATE coach_jobs SET created_at=created_at-INTERVAL '20 seconds'")
+    cfg,workers,send,drain=_governed_pilot(p)
+    for author,text in [(AUTHOR,"Коллеги, подскажите, как лучше провести встречу?"),
+                        (AUTHOR+1,"Я могу помочь с этим вопросом."),
+                        (AUTHOR,"Кто-нибудь может дать совет?")]:
+        _,result=send(text,author=author)
+        assert result.archived and not result.queued
     drain()
     assert not p.provider.calls and not replies(p)
-    assert p.conn.execute("SELECT reason FROM coach_jobs").fetchone()==("governor_invitation_superseded",)
+    assert p.conn.execute("SELECT count(*) FROM coach_jobs").fetchone()==(0,)
 
 
-def test_governor_delivery_rechecks_invitation_after_ai_and_ignores_other_topic(natural_pilot):
+def test_governor_old_automatic_job_is_completed_without_ai_even_in_room(natural_pilot):
     p=natural_pilot
-    cfg,workers,send,drain=_governed_pilot(p,balanced=(TOPIC,))
-    _,result=send("Коллеги, подскажите, как лучше провести встречу?")
-    assert result.queued
-    _,other=send("Сообщение в другой теме.",author=AUTHOR+1,topic=OTHER_TOPIC)
-    assert other.archived and not other.queued
-    p.conn.execute("UPDATE coach_jobs SET created_at=created_at-INTERVAL '20 seconds'")
-    assert workers[TOPIC].run_once()
-    assert p.provider.calls
-    assert p.conn.execute("SELECT count(*) FROM coaching_outputs WHERE mode='auto_report' AND status='pending'").fetchone()[0]>0
-    _,new=send("Уже нашли решение, спасибо.",author=AUTHOR+1)
-    assert new.archived and not new.queued
-    drain()
-    assert not replies(p)
-    assert p.conn.execute("SELECT status FROM coaching_outputs WHERE mode='auto_report'").fetchone()==("cancelled",)
+    _,old=p.intake("Отчёт за день: выполнил синтетическую задачу.",process=False)
+    assert old.queued
+    cfg,workers,send,drain=_governed_pilot(p,room=TOPIC)
+    drain(TOPIC)
+    assert not p.provider.calls and not replies(p)
+    assert p.conn.execute("SELECT reason FROM coach_jobs").fetchone()==("governor_request_required",)
+
+
+def test_governor_room_short_followup_without_permission_switch(natural_pilot):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    _,first=send("Привет",topic=OTHER_TOPIC)
+    assert first.archived and first.queued
+    drain(OTHER_TOPIC)
+    room_repo=CoachRepository(p.conn,chat_id=CHAT,message_thread_id=OTHER_TOPIC,bot_user_id=BOT)
+    permission=room_repo.permissions(AUTHOR)
+    for text in ("Да","Продолжай","Что ещё?"):
+        _,followup=send(text,topic=OTHER_TOPIC)
+        assert followup.archived and followup.queued
+        drain(OTHER_TOPIC)
+    _,closed=send("Стоп",topic=OTHER_TOPIC)
+    assert closed.archived and not closed.queued and closed.route=="governor_closed"
+    drain(OTHER_TOPIC)
+    assert len(replies(p))==4
+    assert room_repo.permissions(AUTHOR)==permission
+    assert not [output for output in p.sender.sent if output.mode=="control"]
+
+
+def test_governor_room_media_is_direct_without_caption(natural_pilot):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    event=_media_update(p,author=AUTHOR,kind="photo")
+    event["message"]["message_thread_id"]=OTHER_TOPIC
+    result=ingest_coach_update(event,conn=p.conn,config=cfg)
+    assert result.archived and result.queued and result.route=="media"
+    workers[OTHER_TOPIC].media.extractor.extract=lambda task,**kw: ("Описание схемы.","vision")
+    drain(OTHER_TOPIC)
+    assert replies(p) and all(o.message_thread_id==OTHER_TOPIC for o in replies(p))
 
 
 def test_governor_closure_cancels_only_own_unsent_answer_tail(natural_pilot):
@@ -621,7 +642,7 @@ def test_governor_closure_cancels_only_own_unsent_answer_tail(natural_pilot):
 
 def test_governor_room_preserves_human_address_and_topic_scope(natural_pilot):
     p=natural_pilot
-    cfg,workers,send,drain=_governed_pilot(p,dialogue=(OTHER_TOPIC,))
+    cfg,workers,send,drain=_governed_pilot(p)
     _,quiet=send("Помоги составить план на завтра")
     assert quiet.archived and not quiet.queued
     _,human=send("@synthetic_friend, помоги составить план на завтра",topic=OTHER_TOPIC)
@@ -640,8 +661,7 @@ def test_governor_pre_activation_publication_cannot_be_sent(natural_pilot):
     assert result.queued
     assert p.workers[TOPIC].run_once()
     assert p.conn.execute("SELECT count(*) FROM coaching_outputs WHERE mode='auto_report' AND status='pending'").fetchone()[0]>0
-    cfg=replace(p.config,governor_chat_id=CHAT,governor_balanced_topic_ids=(TOPIC,),
-                governor_start_epoch=int(datetime.now(timezone.utc).timestamp())+120)
+    cfg=replace(p.config,governor_chat_id=CHAT,governor_room_topic_id=OTHER_TOPIC)
     worker=build_worker(p.conn,cfg,TOPIC,sender=p.sender,provider=p.provider)
     assert worker.run_once()
     assert not replies(p)

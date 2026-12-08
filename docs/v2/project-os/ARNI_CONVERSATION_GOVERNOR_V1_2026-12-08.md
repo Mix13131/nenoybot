@@ -1,85 +1,77 @@
-# Arni Conversation Governor V1 — scoped pilot candidate, 2026-12-08
+# Arni Conversation Governor V1 — one room, requests elsewhere (2026-12-08)
 
-## Purpose and boundaries
+## Decision
 
-Reduce unsolicited interruptions and Telegram message fragmentation, without
-new agents, models, personal profiling, scheduler, historical import, topic
-creation, permission changes, or cross-topic evidence. Base: the deployed
-worker release 271ee3db0cdfd43b6e8467972a132b9f07c1efe8 (PR #173).
-The unfinished direct router (#174), media stabilization (#175) and Rich
-Message normalization (#176) remain separate. This patch does not change
-the old engine's number of paid operations; its own governor/packing is
-deterministic and adds no AI call.
+The owner rejected role switching and unnecessary topic policies. Supersedes
+the initial draft fa4e3fe of PR #177. One room for conversation; everywhere
+else the bot replies only when asked. No user-facing modes, no group-wide
+open-invitation initiative, no grace period or arbitrary text-length rule.
+No new agents or paid model stages.
 
-## Exact policy
+Base: 271ee3db0cdfd43b6e8467972a132b9f07c1efe8 (PR #173).
+The unfinished direct router (#174), media stabilization (#175) and
+Rich Message normalization (#176) remain separate.
 
-- Off by default. Explicit single group, per-topic configuration. Other
-  groups and all legacy behavior unchanged.
-- `observe` is the fallback within the chosen group: capture as previously
-  authorized, no automatic reply. Reports, materials, gallery use this mode.
-- `balanced` is a conservative V1 pilot: explicit open invitation to the
-  group only. Mere length, reports, reflections, shares or mentions of a bot
-  are not invitations. Wait 12 seconds before claiming an automatic job;
-  any newer received message in the exact topic supersedes it before AI
-  or publication. Direct requests bypass this delay. No conversational
-  quota is added.
-- `dialogue` is an explicitly designated room: substantive natural turns
-  may be treated as direct requests without the bot's name. Other addressees,
-  human replies, acknowledgments, link-only posts and closures stay passive.
-  This is a shared room, not a private chat. It does NOT retrieve reports
-  from other topics. Existing consent and provenance rules still apply.
-- Explicit vocative/mention or reply to this bot routes to direct unless
-  a clear closure/decline applies. A clear vocative can ask the bot even
-  inside a human reply. Uncertain addressed turns prefer silence.
-- Closed turn: no new AI job; cancel unsent parts of the same delivered
-  bundle only when the closing reply is bound to the same author/topic.
-  No global cancellation, no change to permanent permissions.
-- Media extraction remains independently authorized; no unsolicited
-  response from derived material. A direct caption or recognized explicit
-  spoken address can still request help. The earlier video speech routing
-  and transcription defects are NOT fixed by this branch.
-- Ordinary direct and automatic answer parts are combined if the exact
-  combined text fits 4096 UTF-16 units. Preserve order and source proofs,
-  remap experiment links to the combined part; no truncation. Large
-  responses retain existing splitting; track/review and controls unchanged.
-- Receipts, reasons and aggregate decision logs have no new private fields.
-  A concurrent incoming event after the final check cannot retract a
-  Telegram send already in flight; this limitation remains.
+## Behavior
 
-## Activation variables (illustrative names, never real identifiers in Git)
+- Candidate disabled until the single exact room pair is configured.
+- The designated room accepts text, short follow-ups, greetings, and supported
+  media without a mention. Existing permission and source guards still apply.
+  A group member addressing another member or replying to a human is not
+  automatically asking Arni. Unknown non-topic reply target is protected.
+- Everywhere else (including other admitted groups, even with matching topic
+  numbers), only a clear vocative, bot mention with a request, or reply to
+  the bot starts ordinary dialogue. Open questions to all people, reports,
+  links, reflections and ordinary discussion do not start unsolicited replies.
+- Clear closure/decline does not launch a new response. A new request in the
+  same message may continue. An author may cancel the unsent tail of their
+  own delivered answer by replying with a closing turn. The message and
+  author/topic checks remain exact. No permanent permission change from
+  ordinary "продолжай" or "стоп"; explicit privacy controls are preserved.
+- Archive capture stays independent from response routing. No new access,
+  cross-topic or cross-group retrieval. The room is public to its group,
+  not a personal confidential conversation. Existing media extraction remains
+  subject to its own authorization. Fresh room media is marked direct at
+  intake, not retroactively made direct by the worker based on location.
+  Existing voice/audio address detection stays available; video speech and
+  Rich Message limitations are not repaired by this change.
+- Already queued automatic jobs end without AI; pending automatic output
+  is cancelled before delivery in all governed locations. Existing explicit
+  requests and their source validation remain intact. No database migration.
+- Ordinary direct answer fragments are combined if the exact combined text
+  fits 4096 UTF-16 units. Preserve order and dependencies, remap experiment
+  links; no truncation. Large responses and historical reviews retain existing
+  splitting.
+- The Governor is deterministic and adds no AI call. It does not change the
+  base Dialogue Engine's existing operation count or provider behavior.
 
-Both arni-web and arni-worker must use the same verified candidate and values.
-`COACH_GOVERNOR_CHAT_ID`: exact negative existing test group ID.
-`COACH_GOVERNOR_START_EPOCH`: positive UTC epoch-second cutover boundary,
-required with group. Auto reports admitted/created before this boundary
-cannot be sent in the governed group. Choose boundary as part of approved
-cutover; no replay. Inspect/drain pending legacy direct jobs and outputs
-before activation, not via a destructive DB cleanup.
-`COACH_GOVERNOR_BALANCED_TOPIC_IDS`: comma-separated allowed chat topics.
-`COACH_GOVERNOR_DIALOGUE_TOPIC_IDS`: distinct explicitly designated topics.
-All other topics in the exact group observe. Empty group means feature off.
-No environment change in this PR.
+## One-time operator configuration
 
-## Acceptance
+Both services must use the same verified candidate and values:
+- COACH_GOVERNOR_CHAT_ID: exact negative ID of the group containing the room.
+- COACH_GOVERNOR_ROOM_TOPIC_ID: exact positive ID of the one room.
+Both are required together. An incomplete/obsolete configuration is rejected.
+All other admitted chat/topic pairs are request-only. No settings per topic,
+per person, or group beyond selecting the one room. No real IDs in Git.
+Old draft epoch/balanced/dialogue-list variables must be absent.
+Before cutover, inspect existing queues and ensure matching web and worker
+release; do not apply the unrelated staged patch for the earlier router.
+Do not destructively clear the database. Review exact scope and rollback.
+Because request-only applies across all admitted groups when enabled,
+activation requires explicit approval of that scope.
 
-- Synthetic two-author intake, exact group/topic, addressed and human reply,
-  forum root, text mentions, closure, new question after thanks/refusal,
-  media direct/observe, config rejection and compaction.
-- PostgreSQL lifecycle: capture independent of job, direct replies from
-  both authors, grace and new-receipt cancellation, post-AI send check,
-  sibling topic isolation, same-author closure tail and pre-cutover output.
-- Exact-SHA isolated Python 3.12/PostgreSQL 16 suite and code review.
-- No production merge/deploy or changes to the unrelated staged router patch.
-  Before real UAT verify currently live web/worker version, exact scope,
-  queue boundary, consistent release/config, rollback and review.
-- Proposed UAT: no unsolicited interruptions of human-to-human conversation;
-  >=95% ordinary answers single bubble; every permitted direct request a
-  response or diagnosed terminal outcome; no repeated response after closure.
-  Seven-day observation is a proposed pilot after separate approval, not
-  an already achieved product result.
+## Verification and release
 
-The narrow invitation policy intentionally does not implement autonomous
-historical insight suggestions, persistent implicit dialogue sessions in
-shared chat, per-person UI modes or cross-topic reading. Those need
-evidence of user acceptance and separate scoped decisions. Prefer a
-conservative pilot to increasing the same broad length trigger again.
+- Synthetic address/closure/short-turn/media tests, exact room tuple and
+  other group with the same topic number, rejected legacy variables,
+  preserve permission controls and source proofs.
+- PostgreSQL tests: two authors, archive independently of routing,
+  no open-invitation jobs, room short continuations without consent changes,
+  room media without caption, old automatic jobs and outputs cancelled,
+  same-author closure tail, joined-groups routing and same topic ID isolation.
+- Run isolated exact-SHA CI, obtain independent review, verify live candidate
+  and scope before real Telegram UAT. This PR does not create the room,
+  change permissions, deploy, send messages, or import old content.
+- Remaining limitations: no cross-topic source retrieval, no full Rich
+  Message normalization, no fix to earlier video/transcription bugs; no
+  guarantee of real-model response quality from synthetic CI.

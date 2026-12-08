@@ -19,7 +19,7 @@ from app_v2.repositories.source_archive_repo import ArchivePermissionError, Sour
 from app_v2.services.coach_ai import CoachAI, OpenAIResponsesProvider
 from app_v2.services.coach_engine import CoachEngine, CoachRequest
 from app_v2.services.coach_media import CoachMediaProcessor, MediaExtractor
-from app_v2.services.coach_governor import compact_reply, is_group_invitation, scope_mode
+from app_v2.services.coach_governor import compact_reply, scope_mode
 
 
 logger = logging.getLogger(__name__)
@@ -64,13 +64,12 @@ def _log_decision(mode: object, action: object, reason: object) -> None:
 
 class CoachWorker:
     def __init__(self, repo: CoachRepository, *, engine, sender, enabled=True, ai_enabled=True, dialogue=None,
-                 maintenance_enabled=True, media=None, governor_mode="legacy", governor_start_epoch=None):
+                 maintenance_enabled=True, media=None, governor_mode="legacy"):
         self.repo, self.engine, self.sender = repo, engine, sender
         self.enabled, self.ai_enabled = enabled, ai_enabled
         self.dialogue, self.media = dialogue, media
         self.maintenance_enabled = maintenance_enabled
         self.governor_mode = governor_mode
-        self.governor_start_epoch = governor_start_epoch
         self._next_maintenance = 0.0
 
     def _unavailable_notice(self, job, text=UNAVAILABLE):
@@ -96,20 +95,13 @@ class CoachWorker:
             if output.mode != "control" and not self.enabled:
                 self.repo.cancel_output(output, reason="feature_disabled")
             elif output.mode == "auto_report" and self.governor_mode != "legacy":
-                if self.governor_mode != "balanced" or not output.job_id:
-                    self.repo.cancel_output(output, reason="governor_observe")
-                else:
-                    self.repo.deliver_output(
-                        output, self.sender.send,
-                        on_sent=self.dialogue.record_sent if self.dialogue else None,
-                        publication_guard=lambda: self.repo.invitation_is_current(
-                            output.job_id, not_before=self.governor_start_epoch))
+                # Old automatic answers cannot escape after the policy changes.
+                self.repo.cancel_output(output, reason="governor_request_required")
             else:
                 self.repo.deliver_output(output, self.sender.send,
                                          on_sent=self.dialogue.record_sent if self.dialogue else None)
             return True
-        job = (self.repo.claim_job(auto_grace_seconds=12) if self.governor_mode == "balanced"
-               else self.repo.claim_job())
+        job = self.repo.claim_job()
         if job is None:
             # Media extraction is independent of the delivery of normal text
             # messages, and never runs on the webhook.
@@ -118,11 +110,9 @@ class CoachWorker:
         if not self.enabled or not self.repo.job_is_current(job):
             self.repo.fail_job(job, "feature_disabled_or_permission_changed")
             return True
-        if job.mode == "auto_report" and self.governor_mode != "legacy" and (
-                self.governor_mode != "balanced" or not is_group_invitation(job.current_text)
-                or not self.repo.invitation_is_current(job.id, not_before=self.governor_start_epoch)):
-            self.repo.complete_job(job, reason="governor_invitation_superseded")
-            _log_decision(job.mode, "SILENCE", "governor_invitation_superseded")
+        if job.mode == "auto_report" and self.governor_mode != "legacy":
+            self.repo.complete_job(job, reason="governor_request_required")
+            _log_decision(job.mode, "SILENCE", "governor_request_required")
             return True
         if not self.ai_enabled:
             self._unavailable_notice(job)
@@ -147,7 +137,7 @@ class CoachWorker:
             if decision.messages and decision.action != "SILENCE":
                 kind = "notice" if decision.reason == "no_authorized_evidence" else "reply"
                 texts, links = decision.messages, decision.experiment_links
-                if self.governor_mode != "legacy" and job.mode in {"direct", "auto_report"}:
+                if self.governor_mode != "legacy" and job.mode == "direct":
                     texts, links = compact_reply(texts, links)
                 self.repo.enqueue_outputs(job, texts, source_proofs=decision.dependencies,
                                           kind=kind, experiment_links=links)
@@ -200,8 +190,7 @@ def build_worker(conn, config: CoachConfig, topic: int, *, chat_id: int | None =
         )
     return CoachWorker(repo, engine=engine, sender=telegram,
                        enabled=config.enabled, ai_enabled=config.ai_enabled,
-                       dialogue=dialogue, media=media, governor_mode=scope_mode(config,chat,topic),
-                       governor_start_epoch=getattr(config,"governor_start_epoch",None))
+                       dialogue=dialogue, media=media, governor_mode=scope_mode(config,chat,topic))
 
 
 class CoachWorkerPool:

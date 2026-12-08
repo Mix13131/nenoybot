@@ -190,14 +190,16 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         captured = archive.capture(normalized) if config.enabled else None
         archived = captured is not None and captured.status in {"archived", "duplicate"}
         governor_mode = scope_mode(config, message.chat_id, message.message_thread_id)
-        turn = (decide_turn(normalized.message, config, governor_mode)
+        turn = (decide_turn(normalized.message, config, governor_mode,
+                            media=message.content_kind in {"voice","audio","photo","document","video","video_note"})
                 if governor_mode != "legacy" else None)
         addressed = turn.addressed if turn is not None else is_coach_addressed(normalized, config)
         if not message.is_edited and not message.contains_external_content:
             control = CoachControls(repo, archive_policy=config.archive_policy,
                                     bot_username=config.bot_username, aliases=config.aliases,
                                     governor_mode=governor_mode).handle(
-                                        normalized, addressed=addressed)
+                                        normalized, addressed=addressed,
+                                        room_direct=bool(turn and turn.reason == "governor_room"))
             if control.handled:
                 if control.reply_text:
                     repo.enqueue_control_output(normalized, control.reply_text, disclosure=control.disclosure)
@@ -227,7 +229,7 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
             enqueued=CoachMediaRepository(
                 conn,chat_id=message.chat_id,message_thread_id=message.message_thread_id
             ).enqueue(message,source_id=captured.source_id,checksum=captured.checksum,
-                      normalized=normalized,addressed=addressed,
+                      normalized=normalized,addressed=(turn.route == "direct" if turn is not None else addressed),
                       reply_to_human=(turn.protected if turn is not None
                                       else _reply_to_another_person(normalized,config)))
             return CoachIngestResult("accepted",archived=archived,queued=enqueued,
@@ -241,8 +243,6 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         if turn is not None:
             if turn.route == "direct" and permissions.direct_request_group_reply:
                 mode = "direct"
-            elif turn.route == "auto_report" and permissions.automatic_allowed:
-                mode = "auto_report"
             # Capture remains independent; passive messages need no paid analysis.
         elif is_coach_addressed(normalized, config):
             if permissions.direct_request_group_reply:
