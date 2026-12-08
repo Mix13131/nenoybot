@@ -160,6 +160,17 @@ class CoachMediaRepository:
             )
             return MediaTask(*row, lease_token=token)
 
+    def governed_receipt(self, task: MediaTask) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM coach_ingest_receipts WHERE telegram_update_id=%s AND chat_id=%s "
+            "AND message_thread_id=%s AND governor_admitted",
+            (task.telegram_update_id,self.chat_id,self.message_thread_id),
+        ).fetchone() is not None
+
+    def cancel_unverified(self, task: MediaTask) -> None:
+        with self.conn.transaction():
+            self._finish_without_text(task, "cancelled", "governor_unverified")
+
     def authorized(self, task: MediaTask) -> bool:
         """Exact original revision, active membership and per-author grant."""
         row = self.conn.execute(

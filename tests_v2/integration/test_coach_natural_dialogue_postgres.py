@@ -631,7 +631,7 @@ def test_governor_closure_cancels_only_own_unsent_answer_tail(natural_pilot):
     assert workers[TOPIC].run_once() # generate
     assert workers[TOPIC].run_once() # first part delivered
     assert len(replies(p))==1
-    _,result=send("Спасибо, пока не надо.",reply_to_message={
+    _,result=send("Спасибо, я уже разобрался.",reply_to_message={
         "message_id":5001,"from":{"id":BOT,"is_bot":True}})
     assert result.archived and not result.queued and result.route=="governor_closed"
     drain()
@@ -666,3 +666,83 @@ def test_governor_pre_activation_publication_cannot_be_sent(natural_pilot):
     assert worker.run_once()
     assert not replies(p)
     assert p.conn.execute("SELECT status FROM coaching_outputs WHERE mode='auto_report'").fetchone()==("cancelled",)
+
+
+@pytest.mark.parametrize("topic",[TOPIC,OTHER_TOPIC])
+def test_governor_human_identity_overrides_alias_and_never_changes_permissions(natural_pilot,topic):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    _,initial=send("Синтетическая запись.",topic=topic)
+    assert initial.archived
+    drain(topic)
+    repo=CoachRepository(p.conn,chat_id=CHAT,message_thread_id=topic,bot_user_id=BOT)
+    permission=repo.permissions(AUTHOR)
+    before=p.conn.execute("SELECT COUNT(*) FROM source_archive_messages WHERE NOT is_deleted").fetchone()[0]
+    count_sent=len(p.sender.sent)
+    count_calls=len(p.provider.calls)
+    _,result=send("Арни, забудь мои сообщения",topic=topic,entities=[
+        {"type":"text_mention","offset":0,"length":4,"user":{"id":AUTHOR+1,"is_bot":False}}])
+    assert result.archived and not result.queued
+    drain(topic)
+    assert repo.permissions(AUTHOR)==permission
+    assert p.conn.execute("SELECT COUNT(*) FROM source_archive_messages WHERE NOT is_deleted").fetchone()[0]==before+1
+    assert len(p.sender.sent)==count_sent and len(p.provider.calls)==count_calls
+
+
+def test_governor_question_about_bot_is_passive_but_vocative_works(natural_pilot):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    _,quiet=send("Как настроить уведомления для @synthetic_natural_bot?")
+    assert quiet.archived and not quiet.queued
+    drain()
+    assert not p.provider.calls and not p.sender.sent
+    _,asked=send("Подскажи, @synthetic_natural_bot, как настроить уведомления?")
+    assert asked.archived and asked.queued
+    drain()
+    assert replies(p)
+
+
+@pytest.mark.parametrize("generated",[False,True])
+def test_governor_pre_activation_direct_work_is_never_delivered(natural_pilot,generated):
+    p=natural_pilot
+    _,old=p.intake("Сегодня мы обсуждали @synthetic_natural_bot и настройки группы.",process=False)
+    assert old.queued and old.route=="direct"
+    assert p.conn.execute("SELECT governor_admitted FROM coach_ingest_receipts").fetchone()==(False,)
+    if generated:
+        assert p.workers[TOPIC].run_once()
+        assert p.conn.execute("SELECT count(*) FROM coaching_outputs WHERE status='pending'").fetchone()[0]>0
+    before=len(p.provider.calls)
+    cfg,workers,send,drain=_governed_pilot(p)
+    drain()
+    assert len(p.provider.calls)==before and not p.sender.sent
+    if generated:
+        assert p.conn.execute("SELECT status FROM coaching_outputs").fetchone()==("cancelled",)
+    else:
+        assert p.conn.execute("SELECT reason FROM coach_jobs").fetchone()==("governor_unverified",)
+    event,asked=send("Арни, предложи следующий шаг.")
+    assert asked.queued
+    assert p.conn.execute("SELECT governor_admitted FROM coach_ingest_receipts WHERE telegram_update_id=%s",
+                          (event["update_id"],)).fetchone()==(True,)
+    drain()
+    assert len(replies(p))==1
+
+
+def test_governor_pre_activation_media_never_extracts_or_sends(natural_pilot):
+    p=natural_pilot
+    event=_media_update(p,author=AUTHOR,kind="photo",caption="Арни, посмотри на схему")
+    old=ingest_coach_update(event,conn=p.conn,config=p.config)
+    assert old.archived and old.queued and old.route=="media"
+    cfg,workers,send,drain=_governed_pilot(p)
+    workers[TOPIC].media.extractor.extract=lambda *a,**kw:pytest.fail("old media extracted")
+    drain()
+    assert not p.provider.calls and not p.sender.sent
+    assert p.conn.execute("SELECT status,reason FROM coach_media_jobs").fetchone()==("cancelled","governor_unverified")
+    assert p.conn.execute("SELECT COUNT(*) FROM source_archive_messages WHERE NOT is_deleted").fetchone()==(1,)
+
+
+def test_governor_legacy_writer_receipt_default_does_not_authorize_output(natural_pilot):
+    p=natural_pilot
+    p.conn.execute("INSERT INTO coach_ingest_receipts(telegram_update_id,chat_id,message_thread_id) VALUES(%s,%s,%s)",
+                   (123456,CHAT,TOPIC))
+    assert p.conn.execute("SELECT governor_admitted FROM coach_ingest_receipts WHERE telegram_update_id=123456").fetchone()==(False,)
+    assert not p.repo.governed_receipt(123456)

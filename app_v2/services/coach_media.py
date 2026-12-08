@@ -336,6 +336,10 @@ class CoachMediaProcessor:
         task=self.repo.claim()
         if task is None:
             return False
+        governor_mode = scope_mode(self.config, task.chat_id, task.message_thread_id)
+        if governor_mode != "legacy" and not self.repo.governed_receipt(task):
+            self.repo.cancel_unverified(task)
+            return True
         if not self.repo.authorized(task):
             self.repo.fail(task,"source_or_grant_changed")
             return True
@@ -351,7 +355,6 @@ class CoachMediaProcessor:
             spoken=text.split("]\n",1)[-1] if task.kind in {"voice","audio"} else ""
             candidate=spoken if task.kind in {"voice","audio"} else (task.caption or "")
             current=SimpleNamespace(message={"text":candidate})
-            governor_mode = scope_mode(self.config, task.chat_id, task.message_thread_id)
             mode=None
             if governor_mode != "legacy":
                 # A new room upload carries explicit_direct from intake. Do not

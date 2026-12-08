@@ -6,7 +6,10 @@ The owner rejected role switching and unnecessary topic policies. Supersedes
 the initial draft fa4e3fe of PR #177. One room for conversation; everywhere
 else the bot replies only when asked. No user-facing modes, no group-wide
 open-invitation initiative, no grace period or arbitrary text-length rule.
-No new agents or paid model stages.
+No new agents or paid model stages. Independent review of a19124d found five
+issues: incidental bot mentions, human alias identity overriding controls, old
+direct queues, closing thanks, and experiment selection after compaction. These
+are addressed in the follow-up candidate with exact regression tests.
 
 Base: 271ee3db0cdfd43b6e8467972a132b9f07c1efe8 (PR #173).
 The unfinished direct router (#174), media stabilization (#175) and
@@ -35,13 +38,15 @@ Rich Message normalization (#176) remain separate.
   intake, not retroactively made direct by the worker based on location.
   Existing voice/audio address detection stays available; video speech and
   Rich Message limitations are not repaired by this change.
-- Already queued automatic jobs end without AI; pending automatic output
-  is cancelled before delivery in all governed locations. Existing explicit
-  requests and their source validation remain intact. No database migration.
+- Migration 0022 adds one boolean admission marker to existing intake receipts.
+  Legacy receipts and old writers default to false. Governed workers reject
+  unverified jobs (including direct), outputs and media before AI/send; no
+  legacy queue replay. Verified current requests retain all source checks.
 - Ordinary direct answer fragments are combined if the exact combined text
   fits 4096 UTF-16 units. Preserve order and dependencies, remap experiment
-  links; no truncation. Large responses and historical reviews retain existing
-  splitting.
+  links; no truncation. If separate answer parts contain distinct reply-selectable
+  experiments, do not combine them. Large responses and historical reviews retain
+  existing splitting.
 - The Governor is deterministic and adds no AI call. It does not change the
   base Dialogue Engine's existing operation count or provider behavior.
 
@@ -54,8 +59,13 @@ Both are required together. An incomplete/obsolete configuration is rejected.
 All other admitted chat/topic pairs are request-only. No settings per topic,
 per person, or group beyond selecting the one room. No real IDs in Git.
 Old draft epoch/balanced/dialogue-list variables must be absent.
-Before cutover, inspect existing queues and ensure matching web and worker
-release; do not apply the unrelated staged patch for the earlier router.
+Before cutover, inspect empty queues and dedicated database identity. Apply additive
+migration 0022 only through approved dedicated coach preparation. The old schema
+writer remains compatible (default false). Roll out the new worker first and
+verify old worker is stopped before switching web to prevent mixed-version sends;
+new worker rejects any legacy receipt during the short transition. Then deploy
+matching web and verify both services/config. No replay; direct requests during
+transition may need to be resent. Do not apply the unrelated staged router patch.
 Do not destructively clear the database. Review exact scope and rollback.
 Because request-only applies across all admitted groups when enabled,
 activation requires explicit approval of that scope.
@@ -71,7 +81,7 @@ activation requires explicit approval of that scope.
   same-author closure tail, joined-groups routing and same topic ID isolation.
 - Run isolated exact-SHA CI, obtain independent review, verify live candidate
   and scope before real Telegram UAT. This PR does not create the room,
-  change permissions, deploy, send messages, or import old content.
+  change production permissions, deploy, send messages, or import old content.
 - Remaining limitations: no cross-topic source retrieval, no full Rich
   Message normalization, no fix to earlier video/transcription bugs; no
   guarantee of real-model response quality from synthetic CI.

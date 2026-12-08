@@ -122,8 +122,10 @@ class CoachControls:
         text=_command_text(message.available_text,bot_username=self.bot_username,aliases=self.aliases)
         if not text:
             return ControlResult(False)
-        slash=text.startswith("/")
-        explicit_natural=addressed or _has_address(message.available_text,bot_username=self.bot_username,aliases=self.aliases)
+        slash=text.startswith("/") and (self.governor_mode == "legacy"
+                                       or message.available_text.lstrip().startswith("/"))
+        explicit_natural=addressed or (self.governor_mode == "legacy" and
+            _has_address(message.available_text,bot_username=self.bot_username,aliases=self.aliases))
         natural=explicit_natural or (room_direct and self.governor_mode == "room")
         if self.governor_mode != "legacy" and not slash and text in {"продолжай", "стоп", "хватит"}:
             # Ordinary continuation/closure must not change user permissions.

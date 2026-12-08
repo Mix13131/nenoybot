@@ -94,9 +94,11 @@ class CoachWorker:
         if output is not None:
             if output.mode != "control" and not self.enabled:
                 self.repo.cancel_output(output, reason="feature_disabled")
-            elif output.mode == "auto_report" and self.governor_mode != "legacy":
-                # Old automatic answers cannot escape after the policy changes.
-                self.repo.cancel_output(output, reason="governor_request_required")
+            elif self.governor_mode != "legacy" and (
+                    output.mode == "auto_report" or not self.repo.governed_output(output)):
+                # Legacy labels, including direct/control, cannot bypass the
+                # new policy during a rolling release.
+                self.repo.cancel_output(output, reason="governor_unverified")
             else:
                 self.repo.deliver_output(output, self.sender.send,
                                          on_sent=self.dialogue.record_sent if self.dialogue else None)
@@ -110,9 +112,11 @@ class CoachWorker:
         if not self.enabled or not self.repo.job_is_current(job):
             self.repo.fail_job(job, "feature_disabled_or_permission_changed")
             return True
-        if job.mode == "auto_report" and self.governor_mode != "legacy":
-            self.repo.complete_job(job, reason="governor_request_required")
-            _log_decision(job.mode, "SILENCE", "governor_request_required")
+        if self.governor_mode != "legacy" and (
+                job.mode == "auto_report" or not self.repo.governed_receipt(job.telegram_update_id)):
+            reason = "governor_request_required" if job.mode == "auto_report" else "governor_unverified"
+            self.repo.complete_job(job, reason=reason)
+            _log_decision(job.mode, "SILENCE", reason)
             return True
         if not self.ai_enabled:
             self._unavailable_notice(job)

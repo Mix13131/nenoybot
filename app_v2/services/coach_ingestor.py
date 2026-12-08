@@ -173,7 +173,8 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
             (message.chat_id, message.message_thread_id),
         ).fetchone():
             return CoachIngestResult("disabled")
-        if not repo.claim_ingest(message.telegram_update_id):
+        governor_mode = scope_mode(config, message.chat_id, message.message_thread_id)
+        if not repo.claim_ingest(message.telegram_update_id, governed=governor_mode != "legacy"):
             return CoachIngestResult("duplicate")
         scope_enabled = repo.scope_enabled()
         if config.enabled and scope_enabled:
@@ -189,12 +190,12 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         # same transaction removes the command together with the user's archive.
         captured = archive.capture(normalized) if config.enabled else None
         archived = captured is not None and captured.status in {"archived", "duplicate"}
-        governor_mode = scope_mode(config, message.chat_id, message.message_thread_id)
         turn = (decide_turn(normalized.message, config, governor_mode,
                             media=message.content_kind in {"voice","audio","photo","document","video","video_note"})
                 if governor_mode != "legacy" else None)
         addressed = turn.addressed if turn is not None else is_coach_addressed(normalized, config)
-        if not message.is_edited and not message.contains_external_content:
+        if (not message.is_edited and not message.contains_external_content
+                and not (turn is not None and turn.protected and not turn.addressed)):
             control = CoachControls(repo, archive_policy=config.archive_policy,
                                     bot_username=config.bot_username, aliases=config.aliases,
                                     governor_mode=governor_mode).handle(

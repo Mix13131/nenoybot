@@ -47,7 +47,7 @@ _DECISION_REASONS = frozenset({
     "CoachBudgetExceeded", "CoachOperationAlreadyAttempted",
     "verified_public_web_research", "web_search_unverified",
     "web_search_temporarily_unavailable", "web_search_response_invalid",
-    "invalid_web_response", "governor_request_required",
+    "invalid_web_response", "governor_request_required", "governor_unverified",
 })
 
 
@@ -184,13 +184,31 @@ class CoachRepository:
             bot_user_id=self.bot_user_id,transient_ttl_seconds=self.transient_ttl_seconds).context(
                 author_user_id,max_bytes=max_bytes,before=before)
 
-    def claim_ingest(self, telegram_update_id: int) -> bool:
+    def claim_ingest(self, telegram_update_id: int, *, governed: bool = False) -> bool:
         if type(telegram_update_id) is not int or telegram_update_id < 0:
             raise ValueError("A Telegram update ID is required")
+        if type(governed) is not bool:
+            raise ValueError("Invalid admission policy")
         return self.conn.execute(
-            "INSERT INTO coach_ingest_receipts(telegram_update_id,chat_id,message_thread_id) VALUES(%s,%s,%s) "
-            "ON CONFLICT DO NOTHING RETURNING telegram_update_id",
-            (telegram_update_id, self.chat_id, self.message_thread_id),
+            "INSERT INTO coach_ingest_receipts(telegram_update_id,chat_id,message_thread_id,governor_admitted) "
+            "VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING telegram_update_id",
+            (telegram_update_id, self.chat_id, self.message_thread_id, governed),
+        ).fetchone() is not None
+
+    def governed_receipt(self, update_id: int) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM coach_ingest_receipts WHERE telegram_update_id=%s AND chat_id=%s "
+            "AND message_thread_id=%s AND governor_admitted",
+            (update_id, self.chat_id, self.message_thread_id),
+        ).fetchone() is not None
+
+    def governed_output(self, output: CoachOutput) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM coaching_outputs o JOIN coach_ingest_receipts r "
+            "ON r.telegram_update_id=o.origin_update_id AND r.chat_id=o.chat_id "
+            "AND r.message_thread_id=o.message_thread_id "
+            "WHERE o.id=%s AND o.chat_id=%s AND o.message_thread_id=%s AND r.governor_admitted",
+            (output.id,self.chat_id,self.message_thread_id),
         ).fetchone() is not None
 
     def claim_control(self, message: ArchiveMessage) -> bool:

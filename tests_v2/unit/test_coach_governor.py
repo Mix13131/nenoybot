@@ -21,6 +21,15 @@ BOT_REPLY = {"message_id": 901, "from": {"id": BOT, "is_bot": True}}
     ("Арни мешает обсуждению, нужно поменять настройки", "request_only", {}, "passive"),
     ("@synthetic_arny_bot помоги сформулировать вопрос", "request_only", {}, "direct"),
     ("Сегодня мы обсуждали @synthetic_arny_bot и настройки группы", "request_only", {}, "passive"),
+    ("Как настроить уведомления для @synthetic_arny_bot?", "request_only", {}, "passive"),
+    ("@synthetic_arny_bot работает хорошо", "request_only", {}, "passive"),
+    ("Арни, забудь мои сообщения", "request_only",
+     {"entities":[{"type":"text_mention","offset":0,"length":4,"user":{"id":501}}]}, "passive"),
+    ("Арни, /forget", "room",
+     {"entities":[{"type":"text_mention","offset":0,"length":4,"user":{"id":501}}]}, "passive"),
+    ("Спасибо, я уже разобрался.", "request_only", {"reply_to_message":BOT_REPLY}, "passive"),
+    ("Я уже разобралась, подскажи другой вариант", "room", {}, "direct"),
+    ("Объясни идею @another_person", "request_only", {"reply_to_message":BOT_REPLY}, "direct"),
     ("Подскажи, @synthetic_arny_bot, как лучше действовать?", "request_only", {}, "direct"),
     ("@another_person, подскажи, как лучше действовать", "request_only", {}, "passive"),
     ("@another_person, у тебя есть мнение об @synthetic_arny_bot?", "request_only", {}, "passive"),
@@ -121,7 +130,9 @@ def test_environment_accepts_one_room():
 
 def test_compaction_preserves_every_character_and_experiment_association():
     assert compact_reply(("Первый вывод.", "Второй вывод."), (("a",0),("b",1))) == (
-        ("Первый вывод.\n\nВторой вывод.",), (("a",0),("b",0)))
+        ("Первый вывод.", "Второй вывод."), (("a",0),("b",1)))
+    assert compact_reply(("Первый вывод.", "Второй вывод."), (("a",1),)) == (
+        ("Первый вывод.\n\nВторой вывод.",), (("a",0),))
     # Telegram counts UTF-16 code units, not Python codepoints.
     messages=("🙂"*1500, "🙂"*1000)
     assert compact_reply(messages, (("a",1),)) == (messages, (("a",1),))
@@ -130,7 +141,7 @@ def test_compaction_preserves_every_character_and_experiment_association():
 
 class Repo:
     def __init__(self, mode, text):
-        self.job=SimpleNamespace(id="synthetic-job", mode=mode,current_text=text,
+        self.job=SimpleNamespace(id="synthetic-job", mode=mode,current_text=text,telegram_update_id=121,
             recovery_attempt=0,chat_id=CHAT,message_thread_id=GENERAL,author_user_id=501,
             source_id="synthetic-source",source_checksum="a"*64,consent_version=1,
             window_days=7,public_confirmed=False)
@@ -143,6 +154,7 @@ class Repo:
     def claim_job(self, **kw):
         self.claim_options.append(kw); job,self.pending=self.pending,None;return job
     def job_is_current(self,job): return True
+    def governed_receipt(self,update_id): return True
     def complete_job(self,job,*,reason): self.completed.append(reason)
     def enqueue_outputs(self,job,texts,**kw): self.outputs.append((texts,kw))
 
@@ -168,3 +180,13 @@ def test_worker_preserves_source_proofs_and_merges_only_reply_bubbles():
     assert worker.run_once()
     assert repo.outputs==[(("Первое\n\nВторое",),{"source_proofs":proof,"kind":"reply",
                                                     "experiment_links":(("experiment",0),)})]
+
+
+def test_worker_rejects_legacy_direct_even_when_its_text_looks_addressed():
+    repo=Repo("direct","Арни, помоги с планом")
+    repo.governed_receipt=lambda update_id:False
+    worker=CoachWorker(repo,engine=SimpleNamespace(process=lambda req: pytest.fail("AI reached")),
+        sender=None,maintenance_enabled=False,governor_mode="room")
+    assert worker.run_once()
+    assert repo.completed==["governor_unverified"]
+    assert not repo.outputs

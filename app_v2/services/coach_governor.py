@@ -11,7 +11,7 @@ _ROUTE = Literal["passive", "direct"]
 _USERNAME = re.compile(r"(?<![\w@])@([A-Za-z0-9_]{5,32})(?![A-Za-z0-9_])")
 _ASK = re.compile(
     r"(?i)^(?:помоги(?:те)?|подскажи(?:те)?|объясни(?:те)?|расскажи(?:те)?|"
-    r"сравни|разбери|проанализируй|посоветуй|найди|покажи|прочитай|посмотри|проверь|оцени|сделай|прокомментируй|"
+    r"сравни|разбери|проанализируй|посоветуй|найди|покажи|прочитай|посмотри|проверь|оцени|сделай|прокомментируй|дай|скажи|напиши|предложи|"
     r"можешь|можете|давай|как\b|почему\b|что\b|зачем\b|где\b|когда\b|"
     r"не\s+(?:надо|нужно|комментируй|отвечай|запоминай)|пока\b|стоп\b|"
     r"продолжай\b|забудь\b|спасибо\b|привет\b)"
@@ -23,12 +23,12 @@ _CLOSURE = re.compile(
     r"(?:пока\s+)?не\s+(?:надо|нужно)|нет\s*[, ]*спасибо)"
     r"(?:[\s,!?.—:…]*(?:спасибо|благодарю|вс[её]\s+(?:понятно|отлично)|"
     r"вопрос\s+(?:уже\s+)?реш[её]н|пока\s+не\s+надо|не\s+надо|"
-    r"не\s+нужно|договорились|доброй\s+ночи))*[\s,!?.—…🙂👍🙏❤️]*$"
+    r"не\s+нужно|договорились|доброй\s+ночи|(?:я\s+)?(?:уже\s+)?разобрал(?:ся|ась)|мы\s+(?:уже\s+)?разобрались))*[\s,!?.—…🙂👍🙏❤️]*$"
 )
 _DECLINE = re.compile(
     r"(?i)^(?:(?:дружище|бро|друг|приятель)\s*[,!:.]\s*)?"
     r"(?:(?:нет\s*[, ]*спасибо)|(?:пока\s+)?не\s+(?:надо|нужно)|"
-    r"вопрос\s+(?:уже\s+)?реш[её]н|на\s+сегодня\s+вс[её])(?=$|[\s,!?.—:…])"
+    r"вопрос\s+(?:уже\s+)?реш[её]н|на\s+сегодня\s+вс[её]|(?:я\s+)?(?:уже\s+)?разобрал(?:ся|ась)|мы\s+(?:уже\s+)?разобрались)(?=$|[\s,!?.—:…])"
 )
 _NEW_QUESTION = re.compile(r"(?i)(?:\?|\b(?:а\s+(?:как|что|почему|можешь)|"
                            r"но\s+(?:подскажи|помоги|объясни|разбери|можешь)|"
@@ -87,7 +87,7 @@ def _leading_address(text: str, config) -> tuple[bool, str]:
             tail = text[match.end():]
             body = tail.lstrip(" \t,:!?.—-")
             # A mention or a vocative is an address. "Арни мешает" is not.
-            direct = (alias.startswith("@") or not body or tail.lstrip().startswith((",", ":", "!", "?", "—"))
+            direct = (not body or tail.lstrip().startswith((",", ":", "!", "?", "—"))
                       or bool(_ASK.match(body)))
             return direct, body if direct else text
     return False, text
@@ -98,13 +98,21 @@ def _address_prefix(prefix: str) -> bool:
     return not prefix or (len(prefix) <= 32 and prefix.endswith(",") and bool(_ASK.match(prefix)))
 
 
-def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool, bool]:
+def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool]:
     username = (getattr(config, "bot_username", None) or "").lstrip("@").casefold()
     bot_id = getattr(config, "bot_user_id", None)
-    names = {m.group(1).casefold() for m in _USERNAME.finditer(text)}
-    bot_named = bool(username and username in names)
-    other_named = bool(names - ({username} if username else set()))
+    matches = tuple(_USERNAME.finditer(text))
+    other_named = any(m.group(1).casefold() != username for m in matches)
+    # A username inside the subject of a question is not a vocative.
     leading_entity = False
+    for mention in matches:
+        if mention.group(1).casefold() != username:
+            continue
+        prefix = text[:mention.start()].strip()
+        suffix = text[mention.end():].lstrip()
+        if (prefix and _address_prefix(prefix) and
+                (not suffix or suffix.startswith((",", ":", "!", "?", "—")))):
+            leading_entity = True
     other_target = any(m.group(1).casefold() != username and _address_prefix(text[:m.start()])
                        for m in _USERNAME.finditer(text))
     for key in ("entities", "caption_entities"):
@@ -129,12 +137,11 @@ def _mention_flags(message: dict, config, text: str) -> tuple[bool, bool, bool, 
                 except UnicodeError:
                     pass
             if type(identity) is int and bot_id is not None and identity == bot_id:
-                bot_named = True
                 leading_entity |= target
             else:
                 other_named = True
                 other_target |= target
-    return bot_named, other_named, leading_entity, other_target
+    return other_named, leading_entity, other_target
 
 
 def decide_turn(message: dict, config, mode: ConversationLocation, *, media=False,
@@ -148,16 +155,18 @@ def decide_turn(message: dict, config, mode: ConversationLocation, *, media=Fals
     replied_to_bot = bool(reply and bot_id is not None and reply.get("id") == bot_id
                           and reply.get("is_bot") is True)
     replied_to_other = reply is not None and not replied_to_bot
-    bot_named, other_named, leading_entity, other_target = _mention_flags(message, config, text)
+    other_named, leading_entity, other_target = _mention_flags(message, config, text)
     # A reference to another person inside the dedicated room can be a
     # subject of conversation. In other topics require an unambiguous address.
-    protected = bool(protected or replied_to_other or
-                     (other_target if mode == "room" else other_named))
+    protected = bool(protected or replied_to_other or other_target)
+    # A Telegram text_mention identifying a different addressee takes
+    # precedence over a coincidentally matching display name or alias.
     # A specific vocative overrides an enclosing reply to another person.
     # An incidental mention of the bot never overrides another addressee.
-    direct = bool(leading or explicit_direct or
-                  (not protected and (replied_to_bot or leading_entity or
-                                      (bot_named and bool(_ASK.match(text))))))
+    direct = bool(not other_target and (leading or explicit_direct or
+                  leading_entity or (replied_to_bot and not protected)))
+    if not direct and mode != "room" and other_named:
+        protected = True
     in_room = mode == "room" and not protected
     if (direct or in_room) and body and (_CLOSURE.fullmatch(body) or
                             (_DECLINE.match(body) and not _NEW_QUESTION.search(body))):
@@ -185,6 +194,10 @@ def compact_reply(messages, experiment_links):
     if any(not isinstance(link, (tuple, list)) or len(link) != 2 or
            not isinstance(link[0], str) or type(link[1]) is not int or
            not 0 <= link[1] < len(messages) for link in links):
+        return messages, links
+    # Separate experiment-bearing messages are separately selectable by
+    # Telegram reply. Packing them would lose that existing interaction.
+    if len({part for _, part in links}) > 1:
         return messages, links
     joined = "\n\n".join(messages)
     if len(joined.encode("utf-16-le")) // 2 > 4096:
