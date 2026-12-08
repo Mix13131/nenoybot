@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from app_v2.adapters.telegram_rich import project_rich_message, rich_routing_message
 from app_v2.domain.enums import EventType, ScopeType
 from app_v2.domain.events import EventEnvelope
 
@@ -179,6 +180,7 @@ def _normalize_message(
     edited: bool,
     bot_username: str | None,
     bot_user_id: str | None,
+    include_rich: bool = False,
 ) -> NormalizedTelegramUpdate | None:
     chat = message.get("chat")
     if not isinstance(chat, dict) or chat.get("id") is None:
@@ -186,7 +188,8 @@ def _normalize_message(
 
     actor = message.get("from") if isinstance(message.get("from"), dict) else None
     scope_type = _scope_for_chat(chat)
-    text = message.get("text") if isinstance(message.get("text"), str) else None
+    routing = rich_routing_message(message) if include_rich else message
+    text = routing.get("text") if isinstance(routing.get("text"), str) else None
     reply = message.get("reply_to_message") if isinstance(message.get("reply_to_message"), dict) else None
     reply_from = reply.get("from") if reply and isinstance(reply.get("from"), dict) else None
     reply_to_bot = bool(reply_from and reply_from.get("is_bot"))
@@ -195,10 +198,11 @@ def _normalize_message(
         bot_username=bot_username,
         bot_user_id=bot_user_id,
     )
-    reply_to_text = reply.get("text") if reply and isinstance(reply.get("text"), str) else None
+    reply_view = rich_routing_message(reply) if include_rich and reply else reply
+    reply_to_text = reply_view.get("text") if reply_view and isinstance(reply_view.get("text"), str) else None
     name_address = _is_name_address(text or "")
     direct_mention = _is_direct_mention(
-        message,
+        routing,
         bot_username=bot_username,
         bot_user_id=bot_user_id,
     )
@@ -257,7 +261,9 @@ def _normalize_message(
             "name_address": name_address,
             "address_body": address_body,
             "incomplete_turn": incomplete_turn,
-            "mentions": _mention_metadata(message),
+            "mentions": _mention_metadata(routing),
+            **({"rich_message_status": project_rich_message(message).reason}
+               if include_rich and "rich_message" in message else {}),
             "message_thread_id": message.get("message_thread_id"),
             "edited": edited,
         },
@@ -317,6 +323,7 @@ def normalize_update(
     *,
     bot_username: str | None = None,
     bot_user_id: str | None = None,
+    include_rich: bool = False,
 ) -> NormalizedTelegramUpdate | None:
     update_id = update.get("update_id")
     if not isinstance(update_id, int):
@@ -329,6 +336,7 @@ def normalize_update(
             edited=True,
             bot_username=bot_username,
             bot_user_id=bot_user_id,
+            include_rich=include_rich,
         )
     if isinstance(update.get("message"), dict):
         return _normalize_message(
@@ -337,6 +345,7 @@ def normalize_update(
             edited=False,
             bot_username=bot_username,
             bot_user_id=bot_user_id,
+            include_rich=include_rich,
         )
     if isinstance(update.get("message_reaction"), dict):
         return _normalize_reaction(update_id, update["message_reaction"])

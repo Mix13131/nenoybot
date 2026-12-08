@@ -100,9 +100,9 @@ class ArchiveMessage:
         if self.body_coverage not in {"full", "partial", "unavailable"}:
             raise ValueError("invalid body_coverage")
         if self.body_coverage == "full" and (
-            self.content_kind != "text" or self.available_text is None
+            self.content_kind not in {"text", "rich_message"} or self.available_text is None
         ):
-            raise ValueError("full coverage requires captured plain text")
+            raise ValueError("full coverage requires captured text")
         if self.body_coverage == "partial" and self.available_text is None:
             raise ValueError("partial coverage requires captured text or caption")
         if self.body_coverage == "unavailable" and self.available_text is not None:
@@ -116,7 +116,7 @@ class ArchiveMessage:
                 _integer(value, "file_size", minimum=0)
             elif not isinstance(value, str) or not value or len(value) > 2048:
                 raise ValueError(f"{key} must be a nonempty reference string")
-        if self.content_kind == "text" and self.media_reference:
+        if self.content_kind in {"text", "rich_message"} and self.media_reference:
             raise ValueError("plain text cannot claim media references")
         object.__setattr__(self, "media_reference", _FrozenReference(self.media_reference))
 

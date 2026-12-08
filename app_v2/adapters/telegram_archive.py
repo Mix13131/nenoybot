@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app_v2.adapters.telegram_rich import project_rich_message
 from app_v2.adapters.telegram_webhook import NormalizedTelegramUpdate
 from app_v2.domain.enums import EventType, ScopeType
 from app_v2.domain.source_archive import ArchiveMessage
@@ -211,6 +212,12 @@ def archive_message_from_update(normalized: NormalizedTelegramUpdate, *,
     media_kind, reference = _media(message)
     content_kind = media_kind or ("text" if text is not None else "caption" if caption is not None else "unsupported")
     coverage = "unavailable" if available_text is None else "full" if content_kind == "text" else "partial"
+    rich = None
+    if "rich_message" in message:
+        if available_text is not None or media_kind != "rich_message" or reference:
+            return None  # Competing bodies/media have uncertain provenance.
+        rich = project_rich_message(message)
+        available_text, coverage = rich.text, rich.coverage
     try:
         return ArchiveMessage(
             chat_id=chat_id,
@@ -226,7 +233,7 @@ def archive_message_from_update(normalized: NormalizedTelegramUpdate, *,
             available_text=available_text,
             body_coverage=coverage,
             media_reference=reference,
-            contains_external_content=_has_external_content(message),
+            contains_external_content=_has_external_content(message) or bool(rich and rich.external),
         )
     except (ValueError, TypeError):
         return None
