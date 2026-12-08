@@ -43,6 +43,8 @@ class CoachConfig:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     ai_timeout_seconds: int = 40
+    governor_chat_id: int | None = None
+    governor_room_topic_id: int | None = None
 
     @property
     def scope_configured(self) -> bool:
@@ -180,6 +182,17 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
                 raise ValueError
         except ValueError as exc:
             raise CoachConfigurationError("COACH_TOPIC_IDS: positive forum IDs required") from None
+    governor_chat = _integer(env, "COACH_GOVERNOR_CHAT_ID", minimum=-(2**63 - 1), maximum=-1)
+    governor_room = _integer(env, "COACH_GOVERNOR_ROOM_TOPIC_ID")
+    if any((env.get(key) or "").strip() for key in (
+            "COACH_GOVERNOR_START_EPOCH", "COACH_GOVERNOR_BALANCED_TOPIC_IDS",
+            "COACH_GOVERNOR_DIALOGUE_TOPIC_IDS")):
+        raise CoachConfigurationError("Obsolete Governor configuration; specify one room")
+    if (governor_chat is None) != (governor_room is None):
+        raise CoachConfigurationError("Governor requires exact room chat and topic together")
+    if governor_chat is not None and group_mode == "configured" and (
+            governor_chat != chat_id or governor_room not in topic_ids):
+        raise CoachConfigurationError("Governor room must be within configured group/topics")
     display_name = get("COACH_DISPLAY_NAME") or "Арни"
     aliases = tuple(dict.fromkeys(item.strip().casefold() for item in
                     (get("COACH_ALIASES") or display_name).split(",") if item.strip()))
@@ -208,6 +221,7 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
         max_input_tokens=_integer(env, "COACH_AI_MAX_INPUT_TOKENS", maximum=500_000),
         max_output_tokens=_integer(env, "COACH_AI_MAX_OUTPUT_TOKENS", maximum=32_000),
         ai_timeout_seconds=_integer(env, "COACH_AI_TIMEOUT_SECONDS", maximum=60, default=40),
+        governor_chat_id=governor_chat, governor_room_topic_id=governor_room,
     )
     if environment == "production" or enabled:
         required = {

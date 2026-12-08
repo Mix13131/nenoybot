@@ -30,6 +30,7 @@ from app_v2.repositories.coach_budget_repo import (
 from app_v2.repositories.coach_media_repo import CoachMediaRepository, MediaTask
 from app_v2.services.coach_ai import CoachAI, CoachAIError, OpenAIResponsesProvider
 from app_v2.services.coach_ingestor import is_coach_addressed, unsolicited_coaching_candidate
+from app_v2.services.coach_governor import decide_turn, scope_mode
 
 
 class MediaProcessingError(RuntimeError):
@@ -335,6 +336,10 @@ class CoachMediaProcessor:
         task=self.repo.claim()
         if task is None:
             return False
+        governor_mode = scope_mode(self.config, task.chat_id, task.message_thread_id)
+        if governor_mode != "legacy" and not self.repo.governed_receipt(task):
+            self.repo.cancel_unverified(task)
+            return True
         if not self.repo.authorized(task):
             self.repo.fail(task,"source_or_grant_changed")
             return True
@@ -350,13 +355,27 @@ class CoachMediaProcessor:
             spoken=text.split("]\n",1)[-1] if task.kind in {"voice","audio"} else ""
             candidate=spoken if task.kind in {"voice","audio"} else (task.caption or "")
             current=SimpleNamespace(message={"text":candidate})
-            direct=task.direct or is_coach_addressed(current,self.config)
             mode=None
-            if direct:
-                mode="direct"
-            elif (not task.reply_to_human and candidate
-                  and unsolicited_coaching_candidate(current,self.config)):
-                mode="auto_report"
+            if governor_mode != "legacy":
+                # A new room upload carries explicit_direct from intake. Do not
+                # retroactively treat an older passive media job as an invitation.
+                turn = decide_turn(current.message, self.config, "request_only", media=True,
+                                   explicit_direct=task.direct, protected=task.reply_to_human)
+                if task.direct and task.caption and task.caption.strip():
+                    caption_turn = decide_turn({"text":task.caption}, self.config, "request_only",
+                                               media=True, explicit_direct=True,
+                                               protected=task.reply_to_human)
+                    if caption_turn.route == "direct":
+                        turn = caption_turn
+                if turn.route == "direct":
+                    mode = "direct"
+            else:
+                direct=task.direct or is_coach_addressed(current,self.config)
+                if direct:
+                    mode="direct"
+                elif (not task.reply_to_human and candidate
+                      and unsolicited_coaching_candidate(current,self.config)):
+                    mode="auto_report"
             self.repo.finish(task,text=text,origin=origin,mode=mode)
         except (CoachTelegramError,MediaProcessingError,CoachAIError) as exc:
             status=(exc.reason_code if isinstance(exc,CoachTelegramError)

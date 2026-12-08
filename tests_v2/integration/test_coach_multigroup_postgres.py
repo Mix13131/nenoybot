@@ -269,3 +269,33 @@ def test_rejoin_arriving_before_old_leave_cancels_old_queue_and_does_not_replay(
                              occurred_at=moment + timedelta(seconds=1))
     assert fresh.archived and fresh.queued
     assert len(joined.sender.sent) == 1
+
+
+
+def test_governor_one_room_and_requests_only_in_all_other_joined_groups(joined):
+    cfg = replace(joined.config, governor_chat_id=GROUP_A, governor_room_topic_id=17)
+    pool = CoachWorkerPool(joined.conn, cfg, sender=joined.sender, provider=joined.provider)
+
+    def send(text, *, chat=GROUP_A, topic=17):
+        event = joined.event(text, chat=chat, topic=topic)
+        result = ingest_coach_update(event, conn=joined.conn, config=cfg)
+        joined.drain(pool)
+        return result
+
+    # A forum topic number is not globally unique.
+    for chat, topic in [(GROUP_A,29), (GROUP_B,17), (GROUP_B,1)]:
+        quiet = send("Коллеги, подскажите, как решить задачу?",chat=chat,topic=topic)
+        assert quiet.archived and not quiet.queued
+    assert not joined.provider.calls and not joined.sender.sent
+    direct = send("Арни, помоги с планом GROUP_B_ONLY",chat=GROUP_B,topic=17)
+    assert direct.queued
+    assert {(o.chat_id,o.message_thread_id) for o in joined.sender.sent} == {(GROUP_B,17)}
+    calls_after_b=len(joined.provider.calls)
+    room = send("Привет! Обсудим GROUP_A_ONLY")
+    assert room.queued
+    assert {(o.chat_id,o.message_thread_id) for o in joined.sender.sent} == {(GROUP_A,17),(GROUP_B,17)}
+    for call in joined.provider.calls[calls_after_b:]:
+        assert "GROUP_B_ONLY" not in json.dumps(call["messages"],ensure_ascii=False)
+    for output in joined.sender.sent:
+        assert all(proof.source_id.startswith(f"tgsrc:{output.chat_id}:{output.message_thread_id}:")
+                   for proof in output.source_proofs)

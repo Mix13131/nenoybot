@@ -107,6 +107,8 @@ class FakeMediaRepo:
         self.failed=[]
     def claim(self):return self.pending.pop(0) if self.pending else None
     def authorized(self,task):return True
+    def governed_receipt(self,task):return True
+    def cancel_unverified(self,task):self.failed.append((task.author_user_id,"governor_unverified"))
     def finish(self,task,*,text,origin,mode=None):
         self.finished.append((task.author_user_id,text,origin,mode))
         return True
@@ -272,3 +274,35 @@ def test_image_ai_is_reserved_before_any_provider_transport_and_reconciled():
     assert [event for event,_ in ledger.calls]==["reserved","settled"]
     assert ledger.calls[0][1]["max_output_tokens"]==500
     assert ledger.calls[-1][1]["input_tokens"]==100
+
+
+def test_governed_media_never_invites_itself_but_keeps_explicit_requests():
+    first=task(author=1001,kind="voice")
+    second=task(author=1002,kind="photo",caption="Арни, прочитай подпись",direct=True)
+    third=task(author=1003,kind="voice",caption="Арни, расшифруй",direct=True)
+    cfg=config()
+    cfg.governor_chat_id=first.chat_id
+    cfg.governor_room_topic_id=first.message_thread_id+1
+    repo=FakeMediaRepo([first,second,third])
+    extractor=SimpleNamespace(extract=lambda media,**kw: (
+        "Я сегодня заметил, что рабочий план нужно уточнить." if media.author_user_id==1001
+        else "На снимке схема." if media.author_user_id==1002
+        else "[Распознанная речь]\nСпасибо!",
+        "vision" if media.kind=="photo" else "speech"))
+    runner=CoachMediaProcessor(repo,config=cfg,telegram=object(),extractor=extractor)
+    assert runner.run_once() and runner.run_once() and runner.run_once()
+    assert [r[-1] for r in repo.finished]==[None,"direct","direct"]
+    assert repo.failed==[]
+
+
+def test_governed_media_rejects_old_direct_before_extraction():
+    item=task(kind="photo",caption="Арни, посмотри",direct=True)
+    repo=FakeMediaRepo([item])
+    repo.governed_receipt=lambda task: False
+    cfg=config()
+    cfg.governor_chat_id=item.chat_id
+    cfg.governor_room_topic_id=item.message_thread_id
+    runner=CoachMediaProcessor(repo,config=cfg,telegram=object(),
+        extractor=SimpleNamespace(extract=lambda *a,**kw:pytest.fail("legacy media extracted")))
+    assert runner.run_once()
+    assert repo.failed==[(item.author_user_id,"governor_unverified")] and not repo.finished
