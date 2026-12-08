@@ -759,3 +759,60 @@ def test_governor_targeted_forget_command_is_not_blocked_by_human_reply(natural_
     assert not p.repo.permissions(AUTHOR).retain_source
     assert p.conn.execute("SELECT is_deleted FROM source_archive_messages WHERE telegram_message_id=%s",
                           (event["message"]["message_id"],)).fetchone()==(True,)
+
+
+def test_governed_rich_reports_preserve_two_authors_and_exact_source_proofs(natural_pilot):
+    from app_v2.repositories.source_archive_repo import SourceArchiveRepository
+    from app_v2.services.coach_sources import CoachSourceSelector
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    markers={AUTHOR:"SYNTHETIC_OWN_RICH_REPORT",AUTHOR+1:"SYNTHETIC_OTHER_RICH_REPORT"}
+    for author,marker in markers.items():
+        event=p.update(None,author=author,rich_message={"blocks":[
+            {"type":"heading","size":2,"text":"Отчёт за день"},
+            {"type":"paragraph","text":{"type":"bold","text":marker}}]})
+        result=ingest_coach_update(event,conn=p.conn,config=cfg)
+        assert result.archived and not result.queued
+        assert ingest_coach_update(event,conn=p.conn,config=cfg).status=="duplicate"
+    rows=p.conn.execute("SELECT author_user_id,available_text,body_coverage,content_kind,source_id,checksum "
+                        "FROM source_archive_revisions ORDER BY author_user_id").fetchall()
+    assert len(rows)==2
+    selector=CoachSourceSelector(SourceArchiveRepository(p.conn))
+    for author,body,coverage,kind,source_id,checksum in rows:
+        assert body=="Отчёт за день\n"+markers[author]
+        assert coverage=="full" and kind=="rich_message"
+        source=selector.current(chat_id=CHAT,message_thread_id=TOPIC,
+                                author_user_id=author,source_id=source_id)
+        assert source.available_text==body and source.checksum==checksum
+        assert selector.current(chat_id=CHAT,message_thread_id=TOPIC,
+                                author_user_id=AUTHOR+1 if author==AUTHOR else AUTHOR,
+                                source_id=source_id) is None
+        assert selector.current(chat_id=CHAT,message_thread_id=OTHER_TOPIC,
+                                author_user_id=author,source_id=source_id) is None
+    assert not p.provider.calls
+    request=p.update(None,rich_message={"blocks":[{"type":"paragraph",
+        "text":["Арни, ",{"type":"bold","text":"дай обратную связь по моему отчёту"}]}]})
+    accepted=ingest_coach_update(request,conn=p.conn,config=cfg)
+    assert accepted.archived and accepted.queued and accepted.route=="direct"
+    drain()
+    assert p.provider.calls and replies(p)
+    serialized=json.dumps(p.provider.calls,ensure_ascii=False)
+    assert markers[AUTHOR] in serialized and markers[AUTHOR+1] not in serialized
+
+
+def test_governed_partial_and_quoted_rich_bodies_stay_passive(natural_pilot):
+    p=natural_pilot
+    cfg,workers,send,drain=_governed_pilot(p)
+    _,accepted=send("Отчёт: синтетический источник")
+    assert accepted.archived
+    for blocks,route in (
+        ([{"type":"paragraph","text":"Арни, помоги"},{"type":"photo","photo":[]}],"rich_partial"),
+        ([{"type":"blockquote","blocks":[{"type":"paragraph","text":"Арни, помоги"}]}],"external"),
+        ([{"type":"future","text":"Арни, помоги"}],"rich_unavailable"),
+    ):
+        e=p.update(None,rich_message={"blocks":blocks})
+        result=ingest_coach_update(e,conn=p.conn,config=cfg)
+        assert result.archived and not result.queued and result.route==route
+    assert p.conn.execute("SELECT count(*) FROM source_archive_revisions WHERE source_status='active'").fetchone()[0]==4
+    drain()
+    assert not p.provider.calls and not replies(p)

@@ -386,7 +386,8 @@ class CoachRepository:
     def enqueue_job(self, normalized, mode: str, *, source_id: str | None = None,
                     window_days: int = 7, public_confirmed: bool = False, now=None) -> str | None:
         message = self.authenticated_message(normalized)
-        if message is None or message.available_text is None or message.contains_external_content:
+        if (message is None or message.available_text is None or message.contains_external_content
+                or (message.content_kind == "rich_message" and message.body_coverage != "full")):
             return None
         if mode not in {"direct","auto_report","weekly_review","track","index"}:
             raise ValueError("Unknown coach job mode")

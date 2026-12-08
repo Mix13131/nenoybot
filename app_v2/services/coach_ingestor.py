@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from app_v2.adapters.telegram_rich import rich_routing_message
 from app_v2.adapters.telegram_archive import archive_message_from_update
 from app_v2.adapters.telegram_webhook import normalize_update
 from app_v2.coach_config import CoachConfig
@@ -31,7 +32,7 @@ class CoachIngestResult:
 
 
 def is_coach_addressed(normalized, config: CoachConfig) -> bool:
-    message = normalized.message
+    message = rich_routing_message(normalized.message)
     text = message.get("text") or message.get("caption") or ""
     if config.bot_username and re.search(r"(?<![\w@])@" + re.escape(config.bot_username) + r"\b", text, re.I):
         return True
@@ -106,7 +107,8 @@ def unsolicited_coaching_candidate(normalized, config: CoachConfig) -> bool:
     The AI still decides whether its participation adds value. All other
     permitted messages are archived regardless of this decision.
     """
-    text = normalized.message.get("text") or normalized.message.get("caption") or ""
+    routing = rich_routing_message(normalized.message)
+    text = routing.get("text") or routing.get("caption") or ""
     if not isinstance(text, str) or not text.strip():
         return False
     if _reply_to_another_person(normalized, config):
@@ -150,7 +152,7 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         return CoachIngestResult("membership_updated" if applied else "duplicate")
     try:
         normalized = normalize_update(update, bot_username=config.bot_username,
-                                      bot_user_id=str(config.bot_user_id) if config.bot_user_id else None)
+                                      bot_user_id=str(config.bot_user_id) if config.bot_user_id else None, include_rich=True)
         message = archive_message_from_update(normalized, allow_group_messages=joined_groups) if normalized is not None else None
     except (KeyError, TypeError, ValueError, OverflowError):
         return CoachIngestResult("ignored")
@@ -190,7 +192,12 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         # same transaction removes the command together with the user's archive.
         captured = archive.capture(normalized) if config.enabled else None
         archived = captured is not None and captured.status in {"archived", "duplicate"}
-        turn = (decide_turn(normalized.message, config, governor_mode,
+        if message.content_kind == "rich_message" and message.body_coverage != "full":
+            # Keep captured captions, but never execute controls or direct
+            # requests reconstructed from an incomplete rich body.
+            return CoachIngestResult("accepted", archived=archived,
+                                     route="rich_partial" if message.available_text else "rich_unavailable")
+        turn = (decide_turn(rich_routing_message(normalized.message), config, governor_mode,
                             media=message.content_kind in {"voice","audio","photo","document","video","video_note"})
                 if governor_mode != "legacy" else None)
         addressed = turn.addressed if turn is not None else is_coach_addressed(normalized, config)
