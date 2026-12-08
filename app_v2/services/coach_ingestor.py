@@ -19,6 +19,7 @@ from app_v2.repositories.coach_media_repo import CoachMediaRepository
 from app_v2.repositories.coach_scope_repo import CoachScopeRepository, membership_from_update
 from app_v2.repositories.source_archive_repo import SourceArchiveRepository
 from app_v2.services.coach_controls import CoachControls
+from app_v2.services.coach_governor import decide_turn, scope_mode
 
 
 @dataclass(frozen=True)
@@ -188,10 +189,15 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         # same transaction removes the command together with the user's archive.
         captured = archive.capture(normalized) if config.enabled else None
         archived = captured is not None and captured.status in {"archived", "duplicate"}
+        governor_mode = scope_mode(config, message.chat_id, message.message_thread_id)
+        turn = (decide_turn(normalized.message, config, governor_mode)
+                if governor_mode != "legacy" else None)
+        addressed = turn.addressed if turn is not None else is_coach_addressed(normalized, config)
         if not message.is_edited and not message.contains_external_content:
             control = CoachControls(repo, archive_policy=config.archive_policy,
-                                    bot_username=config.bot_username, aliases=config.aliases).handle(
-                                        normalized, addressed=is_coach_addressed(normalized, config))
+                                    bot_username=config.bot_username, aliases=config.aliases,
+                                    governor_mode=governor_mode).handle(
+                                        normalized, addressed=addressed)
             if control.handled:
                 if control.reply_text:
                     repo.enqueue_control_output(normalized, control.reply_text, disclosure=control.disclosure)
@@ -207,6 +213,10 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
                                          route=control.job_mode or "control")
         if not config.enabled or not scope_enabled:
             return CoachIngestResult("disabled")
+        if (turn is not None and turn.reason == "governor_closed"
+                and not message.is_edited and not message.contains_external_content):
+            repo.cancel_conversation_tail(message)
+            return CoachIngestResult("accepted", archived=archived, route=turn.reason)
         # Persist media work only after the authenticated archival receipt.
         # This is intentionally separate from normal text analysis: it must
         # not issue a coach reply about an attachment before inspecting bytes.
@@ -217,8 +227,9 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
             enqueued=CoachMediaRepository(
                 conn,chat_id=message.chat_id,message_thread_id=message.message_thread_id
             ).enqueue(message,source_id=captured.source_id,checksum=captured.checksum,
-                      normalized=normalized,addressed=is_coach_addressed(normalized,config),
-                      reply_to_human=_reply_to_another_person(normalized,config))
+                      normalized=normalized,addressed=addressed,
+                      reply_to_human=(turn.protected if turn is not None
+                                      else _reply_to_another_person(normalized,config)))
             return CoachIngestResult("accepted",archived=archived,queued=enqueued,
                                      route="media" if enqueued else "media_ignored")
         if message.is_edited or message.contains_external_content or not message.available_text:
@@ -227,7 +238,13 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
             return CoachIngestResult("accepted", archived=archived, route=reason)
         permissions = repo.permissions(message.author_user_id)
         mode = None
-        if is_coach_addressed(normalized, config):
+        if turn is not None:
+            if turn.route == "direct" and permissions.direct_request_group_reply:
+                mode = "direct"
+            elif turn.route == "auto_report" and permissions.automatic_allowed:
+                mode = "auto_report"
+            # Capture remains independent; passive messages need no paid analysis.
+        elif is_coach_addressed(normalized, config):
             if permissions.direct_request_group_reply:
                 mode = "direct"
         elif unsolicited_coaching_candidate(normalized, config):
@@ -240,4 +257,4 @@ def ingest_coach_update(update: dict[str, Any], *, conn, config: CoachConfig) ->
         # durable queue; the worker explains unavailability for direct requests.
         queued = mode is not None and repo.enqueue_job(normalized, mode=mode, source_id=captured.source_id) is not None
         return CoachIngestResult("accepted", archived=archived, queued=queued,
-                                 route=mode or "passive")
+                                 route=mode or (turn.reason if turn is not None else "passive"))

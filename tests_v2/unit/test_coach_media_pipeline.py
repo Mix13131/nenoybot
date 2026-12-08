@@ -272,3 +272,23 @@ def test_image_ai_is_reserved_before_any_provider_transport_and_reconciled():
     assert [event for event,_ in ledger.calls]==["reserved","settled"]
     assert ledger.calls[0][1]["max_output_tokens"]==500
     assert ledger.calls[-1][1]["input_tokens"]==100
+
+
+def test_governed_media_never_invites_itself_but_keeps_explicit_requests():
+    first=task(author=1001,kind="voice")
+    second=task(author=1002,kind="photo",caption="Арни, прочитай подпись",direct=True)
+    third=task(author=1003,kind="voice",caption="Арни, расшифруй",direct=True)
+    cfg=config()
+    cfg.governor_chat_id=first.chat_id
+    cfg.governor_balanced_topic_ids=(first.message_thread_id,)
+    cfg.governor_dialogue_topic_ids=()
+    repo=FakeMediaRepo([first,second,third])
+    extractor=SimpleNamespace(extract=lambda media,**kw: (
+        "Я сегодня заметил, что рабочий план нужно уточнить." if media.author_user_id==1001
+        else "На снимке схема." if media.author_user_id==1002
+        else "[Распознанная речь]\nСпасибо!",
+        "vision" if media.kind=="photo" else "speech"))
+    runner=CoachMediaProcessor(repo,config=cfg,telegram=object(),extractor=extractor)
+    assert runner.run_once() and runner.run_once() and runner.run_once()
+    assert [r[-1] for r in repo.finished]==[None,"direct","direct"]
+    assert repo.failed==[]

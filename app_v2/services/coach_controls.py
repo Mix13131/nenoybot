@@ -71,18 +71,27 @@ def parse_control(text: str | None, *, bot_username: str | None = None, aliases=
 
 
 class CoachControls:
-    def __init__(self, repo, *, archive_policy: str, bot_username: str | None = None, aliases: tuple[str,...] = ()):
+    def __init__(self, repo, *, archive_policy: str, bot_username: str | None = None, aliases: tuple[str,...] = (), governor_mode="legacy"):
         if archive_policy!="until_author_deletes":
             raise ValueError("An explicit supported archive retention policy is required")
         self.repo,self.archive_policy,self.bot_username=repo,archive_policy,bot_username
         self.aliases=aliases
+        self.governor_mode=governor_mode
+
+    def _topic_policy(self) -> str:
+        policy = {
+            "observe": "В этой теме я наблюдаю и отвечаю по обращению.",
+            "balanced": "В этой теме отвечаю по обращению; сам подключаюсь только к открытому приглашению группы.",
+            "dialogue": "Это комната общения со мной; можно писать обычным языком. Ответы видны всей группе.",
+        }.get(self.governor_mode)
+        return (" " + policy) if policy else ""
 
     def disclosure_text(self) -> str:
         hours=self.repo.transient_ttl_seconds/3600
         return (
             "В этой настроенной группе память, разбор, самостоятельные ответы и персональный трек включены по умолчанию. "
-            "Ваши отдельные остановки имеют приоритет.\n\n"
-            "Сохраняю только ваши новые сообщения и правки в этой теме этой группы. Старую историю и личные чаты не импортирую. "
+            "Ваши отдельные остановки имеют приоритет." + self._topic_policy() + "\n\n"
+            + "Сохраняю только ваши новые сообщения и правки в этой теме этой группы. Старую историю и личные чаты не импортирую. "
             "У медиа сохраняются подпись и ссылка, без содержимого файла. Архив хранится до вашего удаления или отключения памяти. "
             "Мои доставленные ответы тоже сохраняются для продолжения разговора, пока включена работа с историей. "
             "Они очищаются при удалении трека или памяти, отключении истории либо исправлении сообщения, на котором основан ответ. "
@@ -100,7 +109,7 @@ class CoachControls:
                 f"Самостоятельные ответы {'включены' if permission.automatic_allowed else 'остановлены'}. "
                 f"Ответы на ваши вопросы {'включены' if permission.direct_request_group_reply else 'выключены'}. "
                 f"Трек { {'off':'выключен','active':'активен','paused':'на паузе'}[permission.track_status] }. "
-                "Менять это можно обычными словами, обращаясь ко мне.")
+                "Менять это можно обычными словами, обращаясь ко мне." + self._topic_policy())
 
     def handle(self, normalized, *, addressed: bool = False) -> ControlResult:
         message=self.repo.authenticated_message(normalized)

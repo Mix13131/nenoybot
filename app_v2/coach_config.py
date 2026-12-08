@@ -43,6 +43,10 @@ class CoachConfig:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     ai_timeout_seconds: int = 40
+    governor_chat_id: int | None = None
+    governor_start_epoch: int | None = None
+    governor_balanced_topic_ids: tuple[int, ...] = ()
+    governor_dialogue_topic_ids: tuple[int, ...] = ()
 
     @property
     def scope_configured(self) -> bool:
@@ -130,6 +134,22 @@ def _database_url(env: Mapping[str, str]) -> str | None:
         raise CoachConfigurationError("COACH_DATABASE_BASE_URL: invalid PostgreSQL connection information") from None
 
 
+def _governor_topics(env, key):
+    value = env.get(key, "").strip()
+    if not value:
+        return ()
+    try:
+        parts = value.split(",")
+        if len(parts) > 20:
+            raise ValueError
+        topics = tuple(sorted({int(item.strip()) for item in parts}))
+        if any(topic <= 0 or topic >= 2**63 for topic in topics):
+            raise ValueError
+        return topics
+    except ValueError:
+        raise CoachConfigurationError(f"{key}: positive topic IDs required") from None
+
+
 def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
     env = os.environ if env is None else env
     get = lambda key: (env.get(key) or "").strip() or None
@@ -180,6 +200,19 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
                 raise ValueError
         except ValueError as exc:
             raise CoachConfigurationError("COACH_TOPIC_IDS: positive forum IDs required") from None
+    governor_chat = _integer(env, "COACH_GOVERNOR_CHAT_ID", minimum=-(2**63 - 1), maximum=-1)
+    governor_start = _integer(env, "COACH_GOVERNOR_START_EPOCH", maximum=4102444800)
+    governor_balanced = _governor_topics(env, "COACH_GOVERNOR_BALANCED_TOPIC_IDS")
+    governor_dialogue = _governor_topics(env, "COACH_GOVERNOR_DIALOGUE_TOPIC_IDS")
+    if governor_chat is None and (governor_start is not None or governor_balanced or governor_dialogue):
+        raise CoachConfigurationError("COACH_GOVERNOR_CHAT_ID required for Governor policies")
+    if governor_chat is not None and governor_start is None:
+        raise CoachConfigurationError("COACH_GOVERNOR_START_EPOCH required for scoped activation")
+    if set(governor_balanced) & set(governor_dialogue):
+        raise CoachConfigurationError("Governor topic policies must not overlap")
+    if governor_chat is not None and group_mode == "configured" and (
+            governor_chat != chat_id or not set(governor_balanced + governor_dialogue) <= set(topic_ids)):
+        raise CoachConfigurationError("Governor scope must be within configured group/topics")
     display_name = get("COACH_DISPLAY_NAME") or "Арни"
     aliases = tuple(dict.fromkeys(item.strip().casefold() for item in
                     (get("COACH_ALIASES") or display_name).split(",") if item.strip()))
@@ -208,6 +241,9 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
         max_input_tokens=_integer(env, "COACH_AI_MAX_INPUT_TOKENS", maximum=500_000),
         max_output_tokens=_integer(env, "COACH_AI_MAX_OUTPUT_TOKENS", maximum=32_000),
         ai_timeout_seconds=_integer(env, "COACH_AI_TIMEOUT_SECONDS", maximum=60, default=40),
+        governor_chat_id=governor_chat, governor_start_epoch=governor_start,
+        governor_balanced_topic_ids=governor_balanced,
+        governor_dialogue_topic_ids=governor_dialogue,
     )
     if environment == "production" or enabled:
         required = {
