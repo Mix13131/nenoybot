@@ -11,6 +11,8 @@ import os
 import re
 from typing import Mapping
 
+from app_v2.domain.coach_reports import CrossTopicReportPolicy
+
 
 class CoachConfigurationError(ValueError):
     """Configuration key/reason only, never a supplied credential."""
@@ -45,6 +47,8 @@ class CoachConfig:
     ai_timeout_seconds: int = 40
     governor_chat_id: int | None = None
     governor_room_topic_id: int | None = None
+    cross_topic_reports_enabled: bool = False
+    cross_topic_report_policy: CrossTopicReportPolicy | None = None
 
     @property
     def scope_configured(self) -> bool:
@@ -59,6 +63,15 @@ class CoachConfig:
         if self.group_mode == "joined_groups":
             return True
         return chat_id == self.chat_id and topic_id in self.topic_ids
+
+    def cross_topic_reports_for(self, chat_id: int, topic_id: int) -> CrossTopicReportPolicy | None:
+        policy = self.cross_topic_report_policy
+        if (self.cross_topic_reports_enabled and (chat_id, topic_id) == (self.governor_chat_id, self.governor_room_topic_id)
+                and self.permits_scope(chat_id, topic_id)
+                and isinstance(policy, CrossTopicReportPolicy) and policy.applies_to(chat_id, topic_id)
+                and self.permits_scope(chat_id, policy.source_topic_id)):
+            return policy
+        return None
 
     def ai_config(self):
         from app_v2.services.coach_ai import CoachAIConfig
@@ -193,6 +206,22 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
     if governor_chat is not None and group_mode == "configured" and (
             governor_chat != chat_id or governor_room not in topic_ids):
         raise CoachConfigurationError("Governor room must be within configured group/topics")
+    cross_topic_enabled = _bool(env, "COACH_CROSS_TOPIC_REPORTS_ENABLED")
+    report_policy = None
+    if cross_topic_enabled:
+        try:
+            report_policy = CrossTopicReportPolicy(
+                _integer(env, "COACH_CROSS_TOPIC_REPORT_CHAT_ID", minimum=-(2**63 - 1), maximum=-1),
+                _integer(env, "COACH_CROSS_TOPIC_REPORT_SOURCE_TOPIC_ID"),
+                _integer(env, "COACH_CROSS_TOPIC_REPORT_DESTINATION_TOPIC_ID"),
+                get("COACH_CROSS_TOPIC_REPORT_TIMEZONE"),
+            )
+        except ValueError:
+            raise CoachConfigurationError("COACH_CROSS_TOPIC_REPORTS: complete valid one-way mapping and time zone required") from None
+    if report_policy is not None and (
+            not report_policy.applies_to(governor_chat, governor_room)
+            or (group_mode == "configured" and report_policy.source_topic_id not in topic_ids)):
+        raise CoachConfigurationError("COACH_CROSS_TOPIC_REPORTS: mapping must match the Governor room and admitted topics")
     display_name = get("COACH_DISPLAY_NAME") or "Арни"
     aliases = tuple(dict.fromkeys(item.strip().casefold() for item in
                     (get("COACH_ALIASES") or display_name).split(",") if item.strip()))
@@ -222,6 +251,8 @@ def load_coach_config(env: Mapping[str, str] | None = None) -> CoachConfig:
         max_output_tokens=_integer(env, "COACH_AI_MAX_OUTPUT_TOKENS", maximum=32_000),
         ai_timeout_seconds=_integer(env, "COACH_AI_TIMEOUT_SECONDS", maximum=60, default=40),
         governor_chat_id=governor_chat, governor_room_topic_id=governor_room,
+        cross_topic_reports_enabled=cross_topic_enabled,
+        cross_topic_report_policy=report_policy,
     )
     if environment == "production" or enabled:
         required = {

@@ -19,6 +19,8 @@ from uuid import uuid4
 from app_v2.adapters.telegram_archive import archive_message_from_update
 from app_v2.repositories.coach_scope_repo import CoachConfigurationError, CoachScopeRepository, cancel_failed_bundle_tails
 from app_v2.domain.coach import CoachJob, CoachOutput, CoachPermissions, GRANT_FIELDS, SourceProof
+from app_v2.domain.coach_reports import CrossTopicReportPolicy, report_intent
+from app_v2.repositories.coach_report_repo import CoachReportRepository
 from app_v2.domain.source_archive import ArchiveMessage
 from app_v2.repositories.source_archive_repo import ArchivePermissionError, SourceArchiveRepository
 
@@ -27,7 +29,7 @@ logger=logging.getLogger(__name__)
 
 
 _DECISION_REASONS = frozenset({
-    "completed", "ai_disabled", "source_backed_decision", "no_authorized_evidence",
+    "completed", "ai_disabled", "source_backed_decision", "no_authorized_evidence", "cross_topic_report",
     "indexed_without_publication", "generated_silence", "stale_job_current",
     "permission_denied", "stale_job_consent", "sensitive_or_external_current_source",
     "current_source_unavailable", "current_source_body_mismatch",
@@ -69,7 +71,8 @@ def _proof_json(proofs):
 
 class CoachRepository:
     def __init__(self, conn, *, chat_id: int, message_thread_id: int, bot_user_id: int,
-                 transient_ttl_seconds: int = 86400, allow_group_messages: bool = False):
+                 transient_ttl_seconds: int = 86400, allow_group_messages: bool = False,
+                 report_policy: CrossTopicReportPolicy | None = None):
         if type(chat_id) is not int or chat_id >= 0:
             raise ValueError("A negative Telegram group ID is required")
         if any(type(v) is not int or v <= 0 for v in (message_thread_id, bot_user_id)):
@@ -80,6 +83,36 @@ class CoachRepository:
         self.bot_user_id, self.transient_ttl_seconds = bot_user_id, transient_ttl_seconds
         self.allow_group_messages = allow_group_messages
         self.archive = SourceArchiveRepository(conn, allow_group_messages=allow_group_messages)
+        if report_policy is not None and (not isinstance(report_policy, CrossTopicReportPolicy)
+                or not report_policy.applies_to(chat_id, message_thread_id)):
+            raise ValueError("Report policy must match this destination scope")
+        self.report_policy = report_policy
+        self.report_sources = CoachReportRepository(conn, report_policy) if report_policy else None
+
+    @contextmanager
+    def _output_author_lock(self, author, *, kind, require_enabled=True):
+        with self.author_lock(author, require_enabled=require_enabled):
+            if kind == "report_reply":
+                # Acquire the source scope/consent before touching the outbox
+                # row, also the order used by source invalidation triggers.
+                if self.report_sources is None or not self.report_sources.lock_author(author):
+                    raise ArchivePermissionError("Report source scope is unavailable")
+            yield
+
+    def _report_proofs_valid(self, author, proofs, *, current_source_id, window=None):
+        if not self.report_policy or not current_source_id or not proofs:
+            return False
+        p = self.permissions(author)
+        if not (p.retain_source and p.historical_inference and p.direct_request_group_reply):
+            return False
+        if any(not isinstance(proof, SourceProof) for proof in proofs):
+            return False
+        current = [proof for proof in proofs if proof.source_id == current_source_id]
+        reports = [proof for proof in proofs if self.report_policy.is_source_id(proof.source_id)]
+        if len(current) != 1 or len(current) + len(reports) != len(proofs):
+            return False
+        return (self._proofs_valid(author,current,current_source_id=current_source_id,allow_current_only=True)
+                and self.report_sources.valid(author,reports,window=window))
 
     def _key(self, author):
         if type(author) is not int or author <= 0:
@@ -656,10 +689,17 @@ class CoachRepository:
             raise ValueError("Experiment links require a valid zero-based message index")
         if len({p[0] for p in links})!=len(links):
             raise ValueError("An experiment belongs to exactly one delivered answer part")
-        with self.author_lock(job.author_user_id,require_enabled=False):
+        with self._output_author_lock(job.author_user_id,kind=kind,require_enabled=False):
             if not self.scope_enabled() or not self._job_current(job,now=now,lock_job=True):
                 return ()
-            if source_proofs and not self._proofs_valid(job.author_user_id,source_proofs,
+            if kind == "report_reply":
+                period = report_intent(job.current_text) if job.mode == "direct" else None
+                if (not period or links or self.report_policy is None
+                        or not self._report_proofs_valid(job.author_user_id,source_proofs,
+                            current_source_id=job.source_id,
+                            window=self.report_policy.window(period,job.occurred_at))):
+                    return ()
+            elif source_proofs and not self._proofs_valid(job.author_user_id,source_proofs,
                     current_source_id=job.source_id,allow_current_only=job.mode=="direct"):
                 return ()
             # History-backed modes cannot silently strip their evidence.
@@ -757,7 +797,7 @@ class CoachRepository:
         if (output.chat_id,output.message_thread_id)!=(self.chat_id,self.message_thread_id):
             return "cancelled"
         try:
-            with self.author_lock(output.author_user_id, require_enabled=output.mode != "control"):
+            with self._output_author_lock(output.author_user_id, kind=output.kind, require_enabled=output.mode != "control"):
                 row = self.conn.execute(
                     "SELECT text,source_proofs,status,lease_token,expires_at,lease_until,chat_id,message_thread_id,author_user_id,"
                     "mode,kind,consent_version,request_message_id,request_checksum,source_id,job_id,disclosure,experiment_id,bundle_id,part_index "
@@ -788,7 +828,11 @@ class CoachRepository:
                     ).fetchone()
                     allowed = allowed and permission.version==output.consent_version and self._mode_allowed(permission,output.mode)
                     allowed = allowed and bool(current and current[0]==output.request_checksum and current[1]>_now(now))
-                    if output.source_proofs:
+                    if output.kind == "report_reply":
+                        allowed = (allowed and output.mode=="direct" and not experiments
+                            and self._report_proofs_valid(output.author_user_id,output.source_proofs,
+                                current_source_id=output.source_id))
+                    elif output.source_proofs:
                         allowed = allowed and self._proofs_valid(output.author_user_id,output.source_proofs,
                             current_source_id=output.source_id,allow_current_only=output.mode=="direct")
                     elif output.mode!="direct" and output.kind!="notice":
