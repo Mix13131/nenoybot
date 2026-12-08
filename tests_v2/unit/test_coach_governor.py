@@ -194,3 +194,19 @@ def test_worker_rejects_legacy_direct_even_when_its_text_looks_addressed():
     assert worker.run_once()
     assert repo.completed==["governor_unverified"]
     assert not repo.outputs
+
+@pytest.mark.parametrize("verb",[
+    "помоги","помогите","подскажи","подскажите","объясни","объясните","расскажи","расскажите",
+    "сравни","разбери","проанализируй","посоветуй","найди","покажи","прочитай","посмотри",
+    "проверь","оцени","сделай","прокомментируй","дай","скажи","напиши","предложи","можешь","можете","давай",
+])
+def test_recognized_request_verbs_consistent_after_vocative_and_closure(verb):
+    for polite in ("","пожалуйста "):
+        text=f"Арнольд {polite}{verb} другой вариант"
+        entity={"type":"text_mention","offset":0,"length":7,"user":{"id":BOT,"is_bot":True}}
+        assert decide_turn({"text":text,"entities":[entity]},CFG,"request_only").route=="direct"
+        assert decide_turn({"text":f"Арни {polite}{verb} другой вариант"},CFG,"request_only").route=="direct"
+        assert decide_turn({"text":f"Я уже разобрался. {polite}{verb} другой вариант.",
+                            "reply_to_message":BOT_REPLY},CFG,"request_only").route=="direct"
+        assert decide_turn({"text":f"Я уже разобрался, но {polite}{verb} другой вариант.",
+                            "reply_to_message":BOT_REPLY},CFG,"request_only").route=="direct"
